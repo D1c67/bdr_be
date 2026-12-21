@@ -1410,7 +1410,17 @@ class Settings(BaseSettings):
         """Microsoft Foundry and rate-limit settings. Checked whether or not
         Foundry is live, so a bad value refuses to boot instead of surfacing
         the moment someone switches to it from Settings."""
-        url = self.self_hosted_llm_foundry_base_url.strip()
+        # Values pasted into a dashboard often carry a trailing space or
+        # newline; a key with one is rejected by Azure as unauthorized.
+        for name in (
+            "self_hosted_llm_foundry_base_url",
+            "self_hosted_llm_foundry_api_key",
+            "self_hosted_llm_foundry_model",
+            "foundry_plans_model",
+        ):
+            setattr(self, name, (getattr(self, name) or "").strip())
+        self.foundry_reasoning_effort = (self.foundry_reasoning_effort or "").strip().lower()
+        url = self.self_hosted_llm_foundry_base_url
         if url and not url.startswith("https://"):
             raise ValueError(
                 "SELF_HOSTED_LLM_FOUNDRY_BASE_URL must be an https:// URL (the "

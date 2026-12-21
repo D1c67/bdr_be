@@ -513,3 +513,16 @@ def test_rfp_lease_covers_foundry_call_and_pipeline_wait():
         llm_rate_limit_max_wait_pipeline_seconds=30,
     )
     assert s.rfp_email_ingestion_lease_seconds >= 180 + 30 + 400
+
+
+def test_pasted_foundry_values_are_trimmed():
+    s = _s(
+        self_hosted_llm_foundry_api_key="f-key \n",
+        self_hosted_llm_foundry_model=" gpt-6.2-sol ",
+        foundry_plans_model="gpt-6.3-astra\n",
+        foundry_reasoning_effort="Low ",
+    )
+    assert s.self_hosted_llm_foundry_api_key == "f-key"
+    assert s.self_hosted_llm_foundry_model == "gpt-6.2-sol"
+    assert s.foundry_plans_model == "gpt-6.3-astra"
+    assert s.foundry_reasoning_effort == "low"
