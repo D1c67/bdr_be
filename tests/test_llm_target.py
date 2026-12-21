@@ -105,7 +105,7 @@ def test_state_lists_box_c_as_not_set_up_and_hides_unconfigured_local(monkeypatc
     monkeypatch.setattr(llm_target, "get_settings", lambda: _sh())
     out = llm_target.state()
     keys = [o["key"] for o in out["options"]]
-    assert keys == ["ec2", "ec2b", "ec2c"]
+    assert keys == ["ec2", "ec2b", "ec2c", "foundry"]
     c = next(o for o in out["options"] if o["key"] == "ec2c")
     assert c["available"] is False and "N. Virginia" in c["detail"]
     assert out["live_target"] == "ec2" and out["default_target"] == "ec2"

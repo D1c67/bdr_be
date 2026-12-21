@@ -264,7 +264,9 @@ def _one(sb, table: str, **eq: Any) -> dict | None:
 def _model_label(s: Settings) -> str:
     """The model name recorded on call rows and used in error messages."""
     try:
-        return llm.active_model(FEATURE, s)
+        # The plain model (or Foundry deployment) name: it also prices the
+        # call (llm_pricing), so no "foundry:" provider tag here.
+        return llm.plans_model(s)
     except Exception:  # noqa: BLE001 - a label must never fail the caller
         return s.openai_plans_model or "openai"
 

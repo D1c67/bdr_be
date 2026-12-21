@@ -205,7 +205,19 @@ def is_transient(exc: Exception) -> bool:
 
 
 def _service_name(model: str) -> str:
-    return "the local AI server" if model.startswith("self-hosted:") else "the AI provider"
+    if model.startswith("self-hosted:"):
+        return "the local AI server"
+    if model.startswith("foundry:"):
+        return "Microsoft Foundry"
+    return "the AI provider"
+
+
+def _service_name_capitalized(model: str) -> str:
+    """_service_name with a capital first letter, keeping proper nouns
+    intact (str.capitalize would turn "Microsoft Foundry" into
+    "Microsoft foundry")."""
+    name = _service_name(model)
+    return name[:1].upper() + name[1:]
 
 
 def user_message(exc: Exception, model: str) -> str:
@@ -250,13 +262,13 @@ def user_message(exc: Exception, model: str) -> str:
         )
     if kind == KIND_SERVER_ERROR:
         return (
-            f"{_service_name(model).capitalize()} returned an internal error "
+            f"{_service_name_capitalized(model)} returned an internal error "
             f"for the {model} model. Please try again; if it keeps failing, "
             "contact your IT Director."
         )
     if kind == KIND_UNAUTHORIZED:
         return (
-            f"{_service_name(model).capitalize()} rejected the server's "
+            f"{_service_name_capitalized(model)} rejected the server's "
             "credentials. Contact your IT Director to check the API key."
         )
     if kind == KIND_INVALID_OUTPUT:
@@ -273,7 +285,7 @@ def user_message(exc: Exception, model: str) -> str:
         status = getattr(exc, "status_code", None)
         suffix = f" (HTTP {status})" if isinstance(status, int) else ""
         return (
-            f"{_service_name(model).capitalize()} rejected the request{suffix}. "
+            f"{_service_name_capitalized(model)} rejected the request{suffix}. "
             f"The input may be too large or unsupported for the {model} model. "
             "Contact your IT Director if this persists."
         )

@@ -69,7 +69,18 @@ def _parse_hhmm(raw: str, env_name: str) -> tuple[int, int]:
 # Which self-hosted endpoint is live (SELF_HOSTED_LLM_TARGET). Each target is a
 # base URL + API key + served-model triple: SELF_HOSTED_LLM_<TARGET>_{BASE_URL,
 # API_KEY,MODEL}. Adding a box = a new entry here plus its three fields.
-SELF_HOSTED_LLM_TARGETS: tuple[str, ...] = ("local", "ec2", "ec2b", "ec2c")
+# `foundry` is not a box of ours: it is Microsoft Foundry (Azure), a hosted
+# OpenAI endpoint with a per-deployment tokens-per-minute limit. It rides the
+# same switch (Settings > AI model server) but routes as its own provider
+# (services/llm: provider "foundry"), see HOSTED_LLM_TARGETS.
+SELF_HOSTED_LLM_TARGETS: tuple[str, ...] = ("local", "ec2", "ec2b", "ec2c", "foundry")
+# Targets served by a hosted provider instead of one of our boxes. They speak
+# the OpenAI Responses API, are rate limited (HTTP 429) instead of
+# capacity-bound, ignore the per-feature SELF_HOSTED_<FEATURE>_MODEL pins
+# (those name box models) and can also serve AI Estimating.
+HOSTED_LLM_TARGETS: frozenset[str] = frozenset({"foundry"})
+# reasoning.effort values the Foundry GPT-6 family accepts.
+FOUNDRY_REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 
 # reasoning.effort values GPT-6 Astra accepts (no "none"); AI Estimating only.
 PLANS_READER_REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
@@ -152,7 +163,7 @@ class Settings(BaseSettings):
     # Each target also names the model it serves (SELF_HOSTED_LLM_<TARGET>_MODEL);
     # every feature whose SELF_HOSTED_<FEATURE>_MODEL is empty uses that, so the
     # per-feature lines only need touching to override or switch a feature off.
-    self_hosted_llm_target: str = "local"       # local | ec2 | ec2b | ec2c
+    self_hosted_llm_target: str = "local"       # local | ec2 | ec2b | ec2c | foundry
     self_hosted_llm_local_base_url: str = ""    # e.g. http://localhost:11434/v1
     self_hosted_llm_local_api_key: str = ""
     self_hosted_llm_local_model: str = ""
@@ -165,6 +176,47 @@ class Settings(BaseSettings):
     self_hosted_llm_ec2c_base_url: str = ""
     self_hosted_llm_ec2c_api_key: str = ""
     self_hosted_llm_ec2c_model: str = ""
+    # Microsoft Foundry (target `foundry`). BASE_URL is the resource's v1
+    # endpoint, e.g. https://<resource>.openai.azure.com/openai/v1 (or
+    # https://<resource>.services.ai.azure.com/openai/v1); MODEL is the
+    # DEPLOYMENT name of the general model (GPT-6.2 Sol). https only.
+    self_hosted_llm_foundry_base_url: str = ""
+    self_hosted_llm_foundry_api_key: str = ""
+    self_hosted_llm_foundry_model: str = ""
+    # Deployment name AI Estimating (plans_*) uses while Foundry is live
+    # (GPT-6.3 Astra). Empty = AI Estimating stays on OpenAI direct
+    # (OPENAI_PLANS_MODEL) even while Foundry serves everything else.
+    foundry_plans_model: str = ""
+    # The deployments' tokens-per-minute quota (Azure counts the prompt plus
+    # the requested output limit at admission). Calls are paced to stay under
+    # it and a 429 waits and retries instead of failing (services/llm_ratelimit).
+    # 0 = no pacing (429 handling still applies).
+    foundry_tokens_per_minute: int = 1_000_000
+    foundry_plans_tokens_per_minute: int = 1_000_000
+    # Share of each minute's budget only interactive calls (someone waiting on
+    # the page) may use, so background jobs can never starve them.
+    foundry_interactive_reserve_fraction: float = 0.1
+    # reasoning.effort for the non-AI-Estimating features on Foundry. GPT-6.2
+    # Sol is a reasoning model; reasoning tokens bill as output and count
+    # against the output limit, so each call's limit is raised by the headroom.
+    foundry_reasoning_effort: str = "low"
+    foundry_reasoning_headroom_tokens: int = 8000
+    foundry_timeout_seconds: int = 300
+    llm_max_concurrent_foundry: int = 16
+    # How long a rate-limited call keeps waiting and retrying before it gives
+    # up for now. Interactive: someone is waiting on the page. Background
+    # (queue jobs and ingest pipelines): a queue job that still hits the limit
+    # is put back in the queue WITHOUT spending one of its attempts, so a rate
+    # limit never fails a job; a pipeline item retries on its next tick.
+    llm_rate_limit_max_wait_interactive_seconds: float = 120.0
+    llm_rate_limit_max_wait_background_seconds: float = 300.0
+    llm_rate_limit_requeue_seconds: int = 60
+    # Optional per-model price overrides (USD per 1M tokens) as JSON, keyed by
+    # model or deployment name, e.g.
+    # {"gpt-6.2-sol": {"input": 2, "cached_input": 0.2, "output": 10}}
+    # Optional keys: long_context_threshold, long_input_multiplier,
+    # long_output_multiplier. Merged over services/llm_pricing.PRICES.
+    llm_prices_json: str = ""
     self_hosted_llm_timeout_seconds: int = 120
     # TLS hardening: verification stays on; for internal ALB certs point
     # ca_bundle at your private CA's PEM instead of disabling verification.
@@ -568,6 +620,17 @@ class Settings(BaseSettings):
     due_digest_send_hour: int = 6                   # 6:03 AM Pacific
     due_digest_send_minute: int = 3
     due_digest_catchup_hours: int = 4               # down at send time → send late until this, then skip the day
+
+    # ── Daily AI usage report (services/ai_usage_report) ──────────────────────
+    # Every weekday at 5:50 AM Pacific the IT Admins get a Teams card with the
+    # prior day's AI input/output tokens and cost per provider and model
+    # (Monday covers Friday, Saturday and Sunday). Teams only. Multi-worker
+    # safe through the ai_usage_report_log unique index (0230).
+    ai_usage_report_enabled: bool = True
+    ai_usage_report_poll_interval_seconds: int = 60
+    ai_usage_report_send_hour: int = 5              # 5:50 AM Pacific
+    ai_usage_report_send_minute: int = 50
+    ai_usage_report_catchup_hours: int = 4          # down at send time → send late until this, then skip the day
 
     # Calling In poller (services/calling_in, docs/CALLING_IN.md section 5):
     # claims a call_in_entries row when a project lands on a call list and
@@ -1335,6 +1398,47 @@ class Settings(BaseSettings):
                     "in production. Use SELF_HOSTED_LLM_CA_BUNDLE for private CAs "
                     "and re-enable SELF_HOSTED_LLM_VERIFY_TLS."
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_foundry(self) -> "Settings":
+        """Microsoft Foundry and rate-limit settings. Checked whether or not
+        Foundry is live, so a bad value refuses to boot instead of surfacing
+        the moment someone switches to it from Settings."""
+        url = self.self_hosted_llm_foundry_base_url.strip()
+        if url and not url.startswith("https://"):
+            raise ValueError(
+                "SELF_HOSTED_LLM_FOUNDRY_BASE_URL must be an https:// URL (the "
+                "Foundry resource's /openai/v1 endpoint)."
+            )
+        if self.foundry_reasoning_effort not in FOUNDRY_REASONING_EFFORTS:
+            raise ValueError(
+                "FOUNDRY_REASONING_EFFORT must be one of "
+                f"{', '.join(FOUNDRY_REASONING_EFFORTS)} (got {self.foundry_reasoning_effort!r})."
+            )
+        for name in ("foundry_tokens_per_minute", "foundry_plans_tokens_per_minute"):
+            value = getattr(self, name)
+            if value != 0 and value < 10_000:
+                raise ValueError(f"{name.upper()} must be 0 (pacing off) or at least 10000.")
+        if not 0 <= self.foundry_interactive_reserve_fraction <= 0.5:
+            raise ValueError("FOUNDRY_INTERACTIVE_RESERVE_FRACTION must be between 0 and 0.5.")
+        if self.foundry_reasoning_headroom_tokens < 0:
+            raise ValueError("FOUNDRY_REASONING_HEADROOM_TOKENS must be 0 or more.")
+        if self.foundry_timeout_seconds < 30:
+            raise ValueError("FOUNDRY_TIMEOUT_SECONDS must be at least 30.")
+        if self.llm_max_concurrent_foundry < 1:
+            raise ValueError("LLM_MAX_CONCURRENT_FOUNDRY must be at least 1.")
+        if self.llm_rate_limit_max_wait_interactive_seconds < 0 or self.llm_rate_limit_max_wait_background_seconds < 0:
+            raise ValueError("LLM_RATE_LIMIT_MAX_WAIT_*_SECONDS must be 0 or more.")
+        if self.llm_rate_limit_requeue_seconds < 1:
+            raise ValueError("LLM_RATE_LIMIT_REQUEUE_SECONDS must be at least 1.")
+        if self.llm_prices_json.strip():
+            from app.services import llm_pricing
+
+            try:
+                llm_pricing.parse_price_overrides(self.llm_prices_json)
+            except ValueError as exc:
+                raise ValueError(f"LLM_PRICES_JSON is invalid: {exc}") from None
         return self
 
     @model_validator(mode="after")

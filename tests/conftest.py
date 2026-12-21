@@ -18,6 +18,9 @@ os.environ["EMAIL_INGEST_ENABLED"] = "false"
 # The daily due digest defaults on; pin it off so no test that runs the app
 # lifespan can ever start the sender loop against real Graph creds.
 os.environ["DUE_DIGEST_ENABLED"] = "false"
+# Same for the daily AI usage report (services/ai_usage_report): no test that
+# runs the app lifespan may start its Teams sender loop.
+os.environ["AI_USAGE_REPORT_ENABLED"] = "false"
 # The Calling In poller defaults on; pin it off so no test that runs the app
 # lifespan can claim list entries or notify against a real database.
 os.environ["CALL_IN_ENABLED"] = "false"

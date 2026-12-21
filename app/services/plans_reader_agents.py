@@ -1330,7 +1330,7 @@ def _call_model(
     no model and cost nothing."""
     s = get_settings()
     effort = reasoning_effort or run.get("reasoning_effort") or s.plans_reader_reasoning_effort
-    model = run.get("model") or s.openai_plans_model
+    model = run.get("model") or llm.plans_model(s)
     snapshot = _snapshot(
         system=system,
         builder=builder,
@@ -1398,7 +1398,7 @@ def _call_model(
 
 def _estimate_usd(model: str | None, input_tokens: int, output_tokens: int) -> Decimal:
     cost = llm_pricing.estimate_cost(
-        model or get_settings().openai_plans_model,
+        model or llm.plans_model(get_settings()),
         input_tokens=max(0, int(input_tokens or 0)),
         output_tokens=max(0, int(output_tokens or 0)),
     )
@@ -1830,7 +1830,7 @@ def run_group(sb, group_id: str) -> None:
             ).eq("id", group_id).in_("status", list(_ACTIVE_GROUP)).execute()
         return  # over_cap: stays queued for resume
 
-    model = run.get("model") or s.openai_plans_model
+    model = run.get("model") or llm.plans_model(s)
     expected_out = expected_output_tokens(group)
     est_usd = _estimate_usd(model, int(group.get("est_input_tokens") or 0), expected_out)
     try:
@@ -1998,7 +1998,7 @@ def modify_deliverable(
         "ESTIMATOR'S INSTRUCTION (the only instruction in this request):\n" + text,
         role="instruction",
     )
-    model = run.get("model") or s.openai_plans_model
+    model = run.get("model") or llm.plans_model(s)
     in_tokens = sum(_text_tokens(p.get("text", "")) for p in builder.parts) + _text_tokens(MODIFY_SYSTEM)
     out_tokens = max(pack.MIN_OUTPUT_TOKENS_PER_CALL, min(pack.MAX_OUTPUT_TOKENS_PER_CALL, 2 * _text_tokens(_json(current))))
     est_usd = _estimate_usd(model, in_tokens, out_tokens)

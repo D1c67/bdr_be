@@ -119,6 +119,8 @@ _gates_lock = threading.Lock()
 def _gate_for(provider: str, s: Settings) -> _Gate:
     if provider == "self_hosted":
         total = s.llm_max_concurrent_self_hosted
+    elif provider == "foundry":
+        total = s.llm_max_concurrent_foundry
     else:
         total = s.llm_max_concurrent_third_party
     key = (provider, total, s.llm_interactive_reserved_slots)
@@ -174,6 +176,9 @@ def slot(
 # The llm_call_log columns 0152 added. Left out of the retry when the
 # database predates the migration.
 _USAGE_COLUMNS = ("input_tokens", "cached_tokens", "output_tokens", "reasoning_tokens", "cost_usd")
+# The rate-limit columns 0230 added; dropped (with a one-time warning) on a
+# database that predates it, the same way as the 0152 columns.
+_RATE_LIMIT_COLUMNS = ("rate_limit_waits", "rate_limit_wait_ms")
 # PostgREST's "column not found in the schema cache" error code.
 _PGRST_UNKNOWN_COLUMN = "PGRST204"
 _usage_columns_warned = False
@@ -212,6 +217,8 @@ def log_call(
     output_tokens: int | None = None,
     reasoning_tokens: int | None = None,
     cost_usd: Decimal | float | None = None,
+    rate_limit_waits: int | None = None,
+    rate_limit_wait_ms: int | None = None,
 ) -> None:
     """Record one LLM call in llm_call_log. Never raises.
 
@@ -233,7 +240,11 @@ def log_call(
             "duration_ms": duration_ms,
         }
         if error is not None:
-            label = f"self-hosted:{model}" if provider == "self_hosted" else model
+            label = (
+                f"self-hosted:{model}" if provider == "self_hosted"
+                else f"foundry:{model}" if provider == "foundry"
+                else model
+            )
             row["error_kind"] = llm_errors.classify(error)
             row["error"] = llm_errors.user_message(error, label)[:_ERROR_MAX_CHARS]
         for column, value in (
@@ -241,6 +252,8 @@ def log_call(
             ("cached_tokens", cached_tokens),
             ("output_tokens", output_tokens),
             ("reasoning_tokens", reasoning_tokens),
+            ("rate_limit_waits", rate_limit_waits),
+            ("rate_limit_wait_ms", rate_limit_wait_ms),
         ):
             if value is not None:
                 row[column] = int(value)
@@ -249,15 +262,18 @@ def log_call(
             # and Decimal is not JSON serializable. numeric(12, 6) keeps the
             # 6 decimals cost_for rounds to.
             row["cost_usd"] = float(cost_usd)
-        try:
-            get_supabase().table("llm_call_log").insert(row).execute()
-        except Exception as exc:  # noqa: BLE001 - retried below or re-raised
-            usage_keys = [k for k in _USAGE_COLUMNS if k in row]
-            if not usage_keys or not _is_missing_usage_column(exc, usage_keys):
-                raise
-            for key in usage_keys:
-                row.pop(key)
-            get_supabase().table("llm_call_log").insert(row).execute()
-            _warn_usage_columns_missing()
+        # Newest columns first: a database without 0230 loses only the
+        # rate-limit numbers; one without 0152 loses the usage numbers too.
+        for optional in (_RATE_LIMIT_COLUMNS, _USAGE_COLUMNS, ()):
+            try:
+                get_supabase().table("llm_call_log").insert(row).execute()
+                break
+            except Exception as exc:  # noqa: BLE001 - retried below or re-raised
+                keys = [k for k in _RATE_LIMIT_COLUMNS + _USAGE_COLUMNS if k in row]
+                if not optional or not keys or not _is_missing_usage_column(exc, keys):
+                    raise
+                for key in optional:
+                    row.pop(key, None)
+                _warn_usage_columns_missing()
     except Exception:  # noqa: BLE001 - accounting must never break the call
         logger.debug("llm_call_log write failed", exc_info=True)

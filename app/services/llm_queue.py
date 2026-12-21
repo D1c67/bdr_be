@@ -12,7 +12,9 @@ BackgroundTasks:
   queue-disabled mode).
 - Transient failures (model server down / timeout / overloaded / provider
   5xx / unusable output) retry automatically on the schedule in
-  LLM_QUEUE_RETRY_DELAYS. Permanent failures (scanned PDF, missing config,
+  LLM_QUEUE_RETRY_DELAYS. A provider rate limit (kind rate_limited) is not
+  a failure at all: the job goes back in the queue without spending an
+  attempt (LLM_RATE_LIMIT_REQUEUE_SECONDS later), as many times as it takes. Permanent failures (scanned PDF, missing config,
   out of API tokens) fail immediately with a specific user-facing message.
 - Load is queued instead of dropped: the worker runs a bounded number of
   jobs at once and everything else waits its turn, visible to the user as
@@ -1256,6 +1258,36 @@ def _handle_failure_inner(
     message = spec.error_message(exc, model)[:_ERROR_MAX_CHARS]
     attempt = job.get("attempts") or 1
     delays = s.llm_retry_delay_list
+
+    if kind == llm_errors.KIND_RATE_LIMITED:
+        # Owner rule (2026-12-21): a rate limit never fails a job. The call
+        # already waited inside services/llm (LLM_RATE_LIMIT_MAX_WAIT_
+        # BACKGROUND_SECONDS); put the job back WITHOUT spending this attempt
+        # (the claim counted it, so hand it back) and try again shortly. The
+        # domain row stays pending, so the page keeps showing it as queued.
+        delay = s.llm_rate_limit_requeue_seconds
+        requeued = _cas_job(
+            sb,
+            job,
+            {
+                "status": "queued",
+                "attempts": max(0, attempt - 1),
+                "next_attempt_at": (_now() + timedelta(seconds=delay)).isoformat(),
+                "claimed_by": None,
+                "lease_expires_at": None,
+                "error_kind": kind,
+                "last_error": message,
+            },
+        )
+        if requeued:
+            _mark_domain(spec, job, {"status": "pending", "error": None})
+            logger.warning(
+                "llm job %s (%s) rate limited; requeued in %ss without spending an attempt",
+                job["id"],
+                job["job_type"],
+                delay,
+            )
+        return
 
     if llm_errors.is_transient_kind(kind) and attempt <= len(delays):
         delay = delays[attempt - 1]

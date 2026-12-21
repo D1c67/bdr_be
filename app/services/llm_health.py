@@ -91,6 +91,7 @@ FEATURE_LABELS: dict[str, str] = {
 _PROVIDER_LABELS = {
     "anthropic": "Anthropic (Claude)",
     "openai": "OpenAI",
+    "foundry": "Microsoft Foundry",
 }
 
 
@@ -136,6 +137,7 @@ class Snapshot:
 # SELF_HOSTED_LLM_TARGET -> the short place name shown in the status modal.
 _TARGET_LABELS = {
     "local": "local", "ec2": "EC2 box A", "ec2b": "EC2 box B", "ec2c": "EC2 box C",
+    "foundry": "Microsoft Foundry",
 }
 
 

@@ -349,14 +349,14 @@ def test_invalid_json_with_a_schema_is_bad_output(monkeypatch, logged):
 
 def test_non_openai_routes_are_refused(monkeypatch, logged):
     client = _install(monkeypatch, FakeOpenAI())
-    with pytest.raises(llm.LlmNotConfigured, match="needs the OpenAI provider"):
+    with pytest.raises(llm.LlmNotConfigured, match="needs the OpenAI or Microsoft Foundry provider"):
         llm.complete_parts("boq", system="s", parts=PARTS[:1], settings=_s())  # anthropic
     sh = _s(
         full_self_hosted_llms_enabled=True,
         self_hosted_llm_local_base_url="http://localhost:11434/v1",
         self_hosted_llm_local_model="qwen",
     )
-    with pytest.raises(llm.LlmNotConfigured, match="needs the OpenAI provider"):
+    with pytest.raises(llm.LlmNotConfigured, match="needs the OpenAI or Microsoft Foundry provider"):
         llm.complete_parts("proposal", system="s", parts=PARTS[:1], settings=sh)
     assert client.calls == []
     # The plans features are pinned to OpenAI, so the self-hosted switch

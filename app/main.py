@@ -69,6 +69,17 @@ async def lifespan(_: FastAPI):
         from app.services import due_digest
 
         digest_task = asyncio.create_task(due_digest.polling_loop())
+    # Daily AI usage and cost report (services/ai_usage_report): weekday
+    # mornings at 5:50 AM Pacific, a Teams card to every active IT Admin with
+    # the prior day's AI tokens and cost (Monday covers Friday to Sunday).
+    # Multi-worker safe: the ai_usage_report_log (report_date, user_id) unique
+    # index means only one worker's claim wins. Teams goes through Graph, so
+    # it needs the Graph creds; not tied to any sub-app.
+    ai_usage_task: asyncio.Task | None = None
+    if settings.ai_usage_report_enabled and settings.supabase_url and settings.ms_client_id:
+        from app.services import ai_usage_report
+
+        ai_usage_task = asyncio.create_task(ai_usage_report.polling_loop())
     # Auto send (docs/AUTO_SEND.md 7): the 3:00 PM preflight, the 5:05 PM GC
     # sends, missed-run detection and the 5:10 PM digest. Multi-worker safe:
     # the (project_id, bid_date) run row is the claim before any GC email, and
@@ -251,7 +262,7 @@ async def lifespan(_: FastAPI):
     for task in (
         poll_task, reminder_task, digest_task, email_task, rfp_email_task,
         rfp_portal_task, llm_health_task, llm_queue_task, call_in_task, llm_target_task,
-        auto_send_task,
+        auto_send_task, ai_usage_task,
     ):
         if task:
             task.cancel()

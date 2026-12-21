@@ -1,7 +1,7 @@
 """Teams alerts: the "BDR Alerts" bot (0175), routed by role (0177).
 
 A notification row (services/notifications.deliver) and the daily reports
-(due_digest, auto_send_scheduler) reach a person in Microsoft Teams as a
+(due_digest, auto_send_scheduler, ai_usage_report) reach a person in Microsoft Teams as a
 1:1 message from the BDR Alerts bot when their role is routed to Teams for
 that event (services/notification_routing): a short Adaptive Card with the
 project number and name, the message, and a button to the same deep link
@@ -281,6 +281,34 @@ def _run_report(recipients: list[dict], card: dict, summary: str) -> None:
             logger.warning("Teams report not delivered to user %s: %s", p["id"], exc)
         except Exception:  # noqa: BLE001
             logger.exception("Teams report failed (user=%s)", p["id"])
+
+
+def send_report_now(recipient: dict, card: dict, summary: str) -> bool:
+    """Send one report card to one person now, in the caller's thread, for a
+    caller that keeps its own per-recipient ledger and retries a failed send
+    (services/ai_usage_report). `recipient` is a profile dict with id, email
+    and role; the caller has already applied the role routing.
+
+    True when there is nothing to retry: the card went out, the person
+    switched their Teams alerts off, or an RFP test session holds every
+    Teams send. False when it could not be delivered (not configured, an
+    ineligible profile, a Graph or Bot Connector failure); never raises."""
+    if not is_configured() or not _eligible({**recipient, "is_active": True}):
+        return False
+    try:
+        if graph_email._active_test_session(get_supabase()):
+            logger.info("Teams report held: an RFP test session is active")
+            return True
+        state = get_state(recipient["id"])
+        if state.get("enabled") is False:
+            return True
+        _deliver(recipient["id"], recipient["email"], card, summary, state)
+        return True
+    except TeamsAlertError as exc:
+        logger.warning("Teams report not delivered to user %s: %s", recipient["id"], exc)
+    except Exception:  # noqa: BLE001 - the caller retries on False
+        logger.exception("Teams report failed (user=%s)", recipient["id"])
+    return False
 
 
 # ── Delivery ─────────────────────────────────────────────────────────────────

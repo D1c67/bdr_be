@@ -29,6 +29,22 @@ result to text or a parsed JSON dict:
   image-only scans yield no text and raise (the caller's manual-entry
   fallback covers it).
 
+Microsoft Foundry (2026-12-21): the `foundry` target of the model-server
+switch (services/llm_target) is a hosted OpenAI endpoint, not one of our
+boxes, so it routes as its own provider, "foundry": the Responses API (native
+PDFs, images, strict structured outputs, reasoning effort) through an OpenAI
+client pointed at the resource's /openai/v1 URL. While it is live it serves
+every feature, AI Estimating included when FOUNDRY_PLANS_MODEL names a
+deployment (owner decision: GPT-6.3 Astra there, GPT-6.2 Sol everywhere
+else). The per-feature SELF_HOSTED_<FEATURE>_MODEL pins name box models and
+are ignored on Foundry ("off" still switches a feature off).
+
+Rate limits (services/llm_ratelimit): Foundry calls are paced under the
+deployment's tokens-per-minute quota, and on every provider a 429 waits and
+resends inside _guarded instead of failing. A call that runs out of patience
+raises LlmRateLimited (an LlmBusy), which the queue and the pipelines retry
+without spending an attempt.
+
 Security posture: endpoint URLs and keys come only from env (validated at
 boot in core/config — https enforced in production, TLS verification on by
 default with a private-CA override); nothing here logs prompts, keys, or the
@@ -68,10 +84,11 @@ from typing import Any, Callable
 import httpx
 import openai
 
-from app.core.config import Settings, get_settings
+from app.core.config import HOSTED_LLM_TARGETS, Settings, get_settings
 from app.services import llm_target
 from app.services import llm_gate
 from app.services import llm_pricing
+from app.services import llm_ratelimit
 
 logger = logging.getLogger(__name__)
 
@@ -292,7 +309,7 @@ _FEATURES: dict[str, _Feature] = {
 
 @dataclass(frozen=True)
 class Route:
-    provider: str  # "anthropic" | "openai" | "self_hosted"
+    provider: str  # "anthropic" | "openai" | "self_hosted" | "foundry"
     model: str
     api_key: str
     base_url: str = ""
@@ -312,32 +329,67 @@ def _self_hosted_model(spec: _Feature, s: Settings) -> str:
     return explicit or s.self_hosted_llm_target_model
 
 
+def foundry_live(settings: Settings | None = None) -> bool:
+    """True when the live model server (env target or the Settings override)
+    is Microsoft Foundry and the self-hosted switch is on."""
+    s = llm_target.apply(settings or get_settings())
+    return bool(s.full_self_hosted_llms_enabled and s.self_hosted_llm_target in HOSTED_LLM_TARGETS)
+
+
+def _foundry_model(spec: _Feature, s: Settings) -> str:
+    """The Foundry deployment a feature uses: the target's own model. The
+    per-feature pins name box models and are ignored here; "off" still
+    switches the feature off."""
+    explicit = (spec.sh_model(s) or "").strip()
+    if explicit.lower() == SELF_HOSTED_MODEL_OFF:
+        return ""
+    return s.self_hosted_llm_target_model
+
+
+def _pool_route(spec: _Feature, s: Settings) -> Route:
+    """The route into the switchable pool: Foundry when it is the live target,
+    else the live self-hosted box."""
+    if s.self_hosted_llm_target in HOSTED_LLM_TARGETS:
+        return Route(
+            provider="foundry",
+            model=_foundry_model(spec, s),
+            api_key=s.self_hosted_llm_api_key,
+            base_url=s.self_hosted_llm_base_url,
+        )
+    return Route(
+        provider="self_hosted",
+        model=_self_hosted_model(spec, s),
+        api_key=s.self_hosted_llm_api_key,
+        base_url=s.self_hosted_llm_base_url,
+    )
+
+
 def resolve(feature: str, settings: Settings | None = None) -> Route:
     """Resolve a feature to (provider, model, credentials) from the env, with
     the live box override from Settings (services/llm_target) applied."""
     s = llm_target.apply(settings or get_settings())
     spec = _FEATURES[feature]
     if spec.openai_only:
-        # Pinned: the self-hosted switch does not move AI Estimating.
+        # The self-hosted boxes never serve AI Estimating. Foundry does, when
+        # it is live and FOUNDRY_PLANS_MODEL names its deployment; otherwise
+        # AI Estimating stays on OpenAI direct.
+        plans_model = (s.foundry_plans_model or "").strip()
+        if foundry_live(s) and plans_model:
+            return Route(
+                provider="foundry",
+                model=plans_model,
+                api_key=s.self_hosted_llm_api_key,
+                base_url=s.self_hosted_llm_base_url,
+            )
         return Route(provider="openai", model=spec.tp_model(s), api_key=s.openai_api_key)
     if s.full_self_hosted_llms_enabled:
-        return Route(
-            provider="self_hosted",
-            model=_self_hosted_model(spec, s),
-            api_key=s.self_hosted_llm_api_key,
-            base_url=s.self_hosted_llm_base_url,
-        )
+        return _pool_route(spec, s)
     provider = spec.third_party(s) if callable(spec.third_party) else spec.third_party
     if provider == "self_hosted":
         # Env-selectable features (bid_split) may opt INTO the self-hosted pool
         # for just themselves while the master switch is off. The switch stays
         # one-way: true forces EVERY feature self-hosted, never the reverse.
-        return Route(
-            provider="self_hosted",
-            model=_self_hosted_model(spec, s),
-            api_key=s.self_hosted_llm_api_key,
-            base_url=s.self_hosted_llm_base_url,
-        )
+        return _pool_route(spec, s)
     if provider == "anthropic":
         return Route(provider="anthropic", model=spec.tp_model(s), api_key=s.anthropic_api_key)
     return Route(provider="openai", model=spec.tp_model(s), api_key=s.openai_api_key)
@@ -363,6 +415,8 @@ def is_configured(feature: str, settings: Settings | None = None) -> bool:
     route = resolve(feature, settings)
     if route.provider == "self_hosted":
         return bool(route.base_url and route.model)
+    if route.provider == "foundry":
+        return bool(route.base_url and route.api_key and route.model)
     return bool(route.api_key and route.model)
 
 
@@ -381,13 +435,33 @@ def active_model(feature: str, settings: Settings | None = None) -> str:
     route = resolve(feature, s)
     if route.provider == "self_hosted":
         return f"self-hosted:{route.model or '(no model set)'}"
+    if route.provider == "foundry":
+        return f"foundry:{route.model or '(no model set)'}"
     return route.model
+
+
+def plans_model(settings: Settings | None = None) -> str:
+    """The model (or Foundry deployment) AI Estimating calls right now, for
+    run records and cost previews: FOUNDRY_PLANS_MODEL while Foundry is live
+    and names one, else OPENAI_PLANS_MODEL."""
+    return resolve("plans_main", settings).model
 
 
 def _require_route(feature: str, settings: Settings | None) -> tuple[Route, Settings]:
     s = llm_target.apply(settings or get_settings())
     route = resolve(feature, s)
-    if route.provider == "self_hosted":
+    if route.provider == "foundry":
+        if not route.base_url or not route.api_key:
+            raise LlmNotConfigured(
+                "Microsoft Foundry is the live model server but its endpoint or "
+                "API key is not set (SELF_HOSTED_LLM_FOUNDRY_BASE_URL / _API_KEY)."
+            )
+        if not route.model:
+            raise LlmNotConfigured(
+                "Microsoft Foundry is the live model server but no deployment is "
+                f"set for the '{feature}' feature (SELF_HOSTED_LLM_FOUNDRY_MODEL)."
+            )
+    elif route.provider == "self_hosted":
         if not route.base_url:
             raise LlmNotConfigured(
                 "Self-hosted LLM mode is enabled but no endpoint URL is set "
@@ -423,6 +497,8 @@ def _client_for(route: Route, settings: Settings) -> Any:
             settings.third_party_llm_timeout_seconds,
             settings.third_party_llm_max_retries,
         )
+    elif route.provider == "foundry":
+        key = ("foundry", route.base_url, route.api_key, settings.foundry_timeout_seconds)
     else:
         key = (
             "self_hosted",
@@ -454,6 +530,17 @@ def _build_client(route: Route, settings: Settings) -> Any:
             api_key=route.api_key,
             timeout=float(settings.third_party_llm_timeout_seconds),
             max_retries=settings.third_party_llm_max_retries,
+        )
+    if route.provider == "foundry":
+        # The Foundry v1 endpoint speaks the plain OpenAI protocol (no
+        # api-version, the key as a bearer token). SDK retries are off: a 429
+        # is waited out in _guarded (services/llm_ratelimit) where it is
+        # paced, logged and bounded, instead of inside the SDK.
+        return openai.OpenAI(
+            api_key=route.api_key,
+            base_url=route.base_url,
+            timeout=float(settings.foundry_timeout_seconds),
+            max_retries=0,
         )
 
     # Self-hosted: OpenAI-compatible endpoint. TLS verification stays on unless
@@ -770,29 +857,152 @@ def _self_hosted_call(
     return choice.message.content or ""
 
 
+def _foundry_output_limit(max_tokens: int | None, s: Settings) -> int:
+    """The output limit sent to Foundry: the caller's limit (or the default)
+    plus the reasoning headroom, because GPT-6 reasoning tokens count against
+    max_output_tokens. Always explicit: Azure charges the limit against the
+    per-minute quota at admission, so an unset (model-maximum) limit would
+    burn quota for nothing."""
+    return int(max_tokens or _DEFAULT_MAX_TOKENS) + int(s.foundry_reasoning_headroom_tokens)
+
+
+def _foundry_create(client: Any, route: Route, s: Settings, kwargs: dict[str, Any]) -> Any:
+    """responses.create against Foundry, re-syncing the deployment's
+    rate-limit bucket from the response headers (x-ratelimit-remaining-tokens
+    counts every client sharing the deployment)."""
+    raw_api = getattr(client.responses, "with_raw_response", None)
+    if raw_api is None:  # a test double without the raw wrapper
+        return client.responses.create(**kwargs)
+    raw = raw_api.create(**kwargs)
+    llm_ratelimit.observe(base_url=route.base_url, model=route.model, headers=raw.headers, s=s)
+    return raw.parse()
+
+
+def _foundry_call(
+    client: Any,
+    route: Route,
+    s: Settings,
+    system: str,
+    input_: Any,
+    max_tokens: int | None,
+    schema: dict | None,
+    schema_name: str,
+    json_output: bool,
+) -> str:
+    """One Responses call on Foundry for the non-AI-Estimating features.
+
+    Strict structured outputs when a schema is given; a schema the strict
+    mode rejects (HTTP 400: schemas written for Claude or the boxes are not
+    always strict-compatible) is retried once as plain JSON with the schema
+    in the instructions, the way the self-hosted path degrades."""
+    instructions = _schema_hint(system, None) if json_output and schema is None else system
+    kwargs: dict[str, Any] = {
+        "model": route.model,
+        "instructions": instructions,
+        "input": input_,
+        "max_output_tokens": _foundry_output_limit(max_tokens, s),
+        "reasoning": {"effort": s.foundry_reasoning_effort},
+    }
+    if json_output and schema is not None:
+        kwargs["text"] = {
+            "format": {"type": "json_schema", "name": schema_name, "schema": schema, "strict": True}
+        }
+    try:
+        resp = _foundry_create(client, route, s, kwargs)
+    except openai.BadRequestError:
+        if "text" not in kwargs:
+            raise
+        kwargs.pop("text")
+        kwargs["instructions"] = _schema_hint(system, schema)
+        resp = _foundry_create(client, route, s, kwargs)
+    _raise_if_incomplete(resp)
+    return resp.output_text or ""
+
+
+def _foundry_estimate(route: Route, s: Settings, *payload: Any, max_tokens: int | None) -> int:
+    """Tokens Azure will count for a Foundry call (prompt + output limit);
+    0 for every other provider (only Foundry is paced)."""
+    if route.provider != "foundry":
+        return 0
+    return llm_ratelimit.estimate_request_tokens(
+        *payload, max_output_tokens=_foundry_output_limit(max_tokens, s)
+    )
+
+
 # ── Public operations ────────────────────────────────────────────────────────
 
 
-def _guarded(feature: str, route: Route, s: Settings, fn: Callable[[], Any]) -> Any:
+def _guarded(
+    feature: str,
+    route: Route,
+    s: Settings,
+    fn: Callable[[], Any],
+    *,
+    estimate: int = 0,
+) -> Any:
     """Run one provider call inside the concurrency gate and account for it.
 
     The gate caps in-flight calls per provider (LlmBusy on admission
     timeout); every outcome lands in llm_call_log for the AI monitor, with
     the token usage the transport reported and its cost. The same numbers
-    are exposed through last_usage() / last_cost_usd()."""
+    are exposed through last_usage() / last_cost_usd().
+
+    Rate limits (services/llm_ratelimit): a Foundry call first reserves its
+    `estimate` against the deployment's per-minute quota (waiting if the
+    minute is spent), and on every provider a 429 is waited out and the call
+    resent, outside the gate slot so a sleeping call never holds capacity.
+    Past the tier's wait budget the call raises LlmRateLimited (an LlmBusy:
+    the queue and the pipelines retry it without spending an attempt). The
+    waiting is recorded on the call's llm_call_log row."""
     tier = llm_gate.current_tier()
     started = time.monotonic()
+    deadline = started + llm_ratelimit.max_wait_seconds(tier, s)
     box = _UsageBox()
     box_token = _usage_box.set(box)
+    waits = 0
+    waited = 0.0
     try:
-        with llm_gate.slot(route.provider, tier, s):
-            result = fn()
+        while True:
+            if route.provider == "foundry":
+                waited += llm_ratelimit.admit(
+                    base_url=route.base_url,
+                    model=route.model,
+                    estimate=estimate,
+                    tier=tier,
+                    deadline=deadline,
+                    s=s,
+                )
+            try:
+                with llm_gate.slot(route.provider, tier, s):
+                    result = fn()
+                break
+            except Exception as exc:
+                if not llm_ratelimit.is_rate_limited(exc):
+                    raise
+                waits += 1
+                delay = llm_ratelimit.retry_delay(exc, waits)
+                if route.provider == "foundry":
+                    llm_ratelimit.note_rate_limited(
+                        base_url=route.base_url, model=route.model, delay=delay, s=s
+                    )
+                if time.monotonic() + delay > deadline:
+                    logger.warning(
+                        "llm %s (%s %s): still rate limited after %d wait(s), %.0fs; giving up for now",
+                        feature, route.provider, route.model, waits, waited,
+                    )
+                    raise llm_ratelimit.LlmRateLimited() from exc
+                logger.info(
+                    "llm %s (%s %s): rate limited, waiting %.1fs (wait %d)",
+                    feature, route.provider, route.model, delay, waits,
+                )
+                llm_ratelimit.sleep(delay)
+                waited += delay
     except Exception as exc:
-        _log(feature, route, tier, started, box.usage, exc)
+        _log(feature, route, tier, started, box.usage, exc, waits, waited)
         raise
     finally:
         _usage_box.reset(box_token)
-    _log(feature, route, tier, started, box.usage, None)
+    _log(feature, route, tier, started, box.usage, None, waits, waited)
     return result
 
 
@@ -803,12 +1013,15 @@ def _log(
     started: float,
     usage: LlmUsage | None,
     error: Exception | None,
+    rate_limit_waits: int = 0,
+    rate_limit_waited: float = 0.0,
 ) -> None:
     """Publish the call's usage and cost to last_usage() / last_cost_usd()
     and write its llm_call_log row (log_call never raises)."""
     cost = llm_pricing.cost_for(route.model, usage) if usage is not None else None
     _last_usage.set(usage)
     _last_cost.set(cost)
+    waited_ms = int(rate_limit_waited * 1000)
     llm_gate.log_call(
         feature=feature,
         provider=route.provider,
@@ -822,6 +1035,8 @@ def _log(
         output_tokens=usage.output_tokens if usage else None,
         reasoning_tokens=usage.reasoning_tokens if usage else None,
         cost_usd=cost,
+        rate_limit_waits=rate_limit_waits or None,
+        rate_limit_wait_ms=waited_ms or None,
     )
 
 
@@ -847,11 +1062,16 @@ def complete_text(
             return _openai_call(
                 client, route.model, system, input_, max_tokens, None, "response", False
             )
+        if route.provider == "foundry":
+            input_ = messages if len(messages) > 1 else messages[0]["content"]
+            return _foundry_call(
+                client, route, s, system, input_, max_tokens, None, "response", False
+            )
         return _self_hosted_call(
             client, route.model, system, messages, max_tokens, None, "response", False
         )
 
-    return _guarded(feature, route, s, call)
+    return _guarded(feature, route, s, call, estimate=_foundry_estimate(route, s, system, messages, max_tokens=max_tokens))
 
 
 def complete_json(
@@ -891,13 +1111,21 @@ def complete_json(
             text = _openai_call(
                 client, route.model, system, input_, max_tokens, schema, schema_name, True
             )
+        elif route.provider == "foundry":
+            input_ = messages if len(messages) > 1 else messages[0]["content"]
+            text = _foundry_call(
+                client, route, s, system, input_, max_tokens, schema, schema_name, True
+            )
         else:
             text = _self_hosted_call(
                 client, route.model, system, messages, max_tokens, schema, schema_name, True
             )
         return parse_json_loose(text)
 
-    return _guarded(feature, route, s, call)
+    return _guarded(
+        feature, route, s, call,
+        estimate=_foundry_estimate(route, s, system, messages, schema, max_tokens=max_tokens),
+    )
 
 
 def complete_pdf_json(
@@ -957,6 +1185,43 @@ def complete_pdf_json(
             text = _openai_call(
                 client, route.model, "", input_, max_tokens, schema, schema_name, True
             )
+        elif route.provider == "foundry":
+            import base64
+
+            file_input = [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_file",
+                            "filename": filename,
+                            "file_data": "data:application/pdf;base64,"
+                            + base64.b64encode(pdf_bytes).decode(),
+                        },
+                        {"type": "input_text", "text": prompt},
+                    ],
+                }
+            ]
+            try:
+                text = _foundry_call(
+                    client, route, s, "", file_input, max_tokens, schema, schema_name, True
+                )
+            except openai.BadRequestError:
+                # The deployment refused the PDF itself (file input is not
+                # enabled everywhere on Azure): read its text locally instead,
+                # the way the self-hosted path does.
+                doc_text = _pdf_to_text(pdf_bytes)
+                if not doc_text.strip():
+                    raise ValueError(
+                        "The PDF contains no extractable text (likely a scanned image) "
+                        "and the AI deployment would not read the file directly."
+                    ) from None
+                user = (
+                    f"{prompt}\n\nExtracted text of {filename}:\n<document>\n{doc_text}\n</document>"
+                )
+                text = _foundry_call(
+                    client, route, s, "", user, max_tokens, schema, schema_name, True
+                )
         else:
             doc_text = _pdf_to_text(pdf_bytes)
             if not doc_text.strip():
@@ -979,7 +1244,10 @@ def complete_pdf_json(
             )
         return parse_json_loose(text)
 
-    return _guarded(feature, route, s, call)
+    estimate = _foundry_estimate(route, s, prompt, schema, max_tokens=max_tokens)
+    if estimate:
+        estimate += llm_ratelimit.file_tokens(len(pdf_bytes))
+    return _guarded(feature, route, s, call, estimate=estimate)
 
 
 def complete_images_json(
@@ -1034,7 +1302,7 @@ def complete_images_json(
                 [{"role": "user", "content": content}],
                 max_tokens,
             )
-        elif route.provider == "openai":
+        elif route.provider in ("openai", "foundry"):
             parts: list[dict] = []
             for label, data in images:
                 parts.append({"type": "input_text", "text": label})
@@ -1046,16 +1314,29 @@ def complete_images_json(
                     }
                 )
             parts.append({"type": "input_text", "text": prompt})
-            text = _openai_call(
-                client,
-                route.model,
-                system,
-                [{"role": "user", "content": parts}],
-                max_tokens,
-                schema,
-                schema_name,
-                True,
-            )
+            if route.provider == "foundry":
+                text = _foundry_call(
+                    client,
+                    route,
+                    s,
+                    system,
+                    [{"role": "user", "content": parts}],
+                    max_tokens,
+                    schema,
+                    schema_name,
+                    True,
+                )
+            else:
+                text = _openai_call(
+                    client,
+                    route.model,
+                    system,
+                    [{"role": "user", "content": parts}],
+                    max_tokens,
+                    schema,
+                    schema_name,
+                    True,
+                )
         else:
             chat_parts: list[dict] = []
             for label, data in images:
@@ -1082,7 +1363,14 @@ def complete_images_json(
             )
         return parse_json_loose(text)
 
-    return _guarded(feature, route, s, call)
+    image_parts = [{"type": "input_image"} for _ in images]
+    return _guarded(
+        feature, route, s, call,
+        estimate=_foundry_estimate(
+            route, s, system, prompt, schema, [label for label, _ in images], image_parts,
+            max_tokens=max_tokens,
+        ),
+    )
 
 
 def _tool_output_item(out: dict) -> dict:
@@ -1235,10 +1523,10 @@ def complete_parts(
     _reset_last()
     base = llm_target.apply(settings or get_settings())
     route = resolve(feature, base)
-    if route.provider != "openai":
+    if route.provider not in ("openai", "foundry"):
         raise LlmNotConfigured(
-            f"The '{feature}' feature needs the OpenAI provider for mixed content "
-            f"calls; it is routed to {route.provider}."
+            f"The '{feature}' feature needs the OpenAI or Microsoft Foundry provider "
+            f"for mixed content calls; it is routed to {route.provider}."
         )
     route, s = _require_route(feature, base)
     if tool_outputs is not None and not previous_response_id:
@@ -1273,6 +1561,11 @@ def complete_parts(
             }
         }
 
+    if route.provider == "foundry" and max_tokens is None:
+        # Azure charges the output limit against the per-minute quota at
+        # admission; an unset limit would reserve the model's maximum.
+        kwargs["max_output_tokens"] = _foundry_output_limit(None, s)
+
     effective_timeout = float(
         timeout if timeout is not None else s.plans_reader_call_timeout_seconds
     )
@@ -1288,7 +1581,10 @@ def complete_parts(
                 "This AI Estimating attempt lost its queue lease (another worker "
                 "may own the job now), so the request was not sent."
             )
-        resp = client.responses.create(**kwargs)
+        if route.provider == "foundry":
+            resp = _foundry_create(client, route, s, kwargs)
+        else:
+            resp = client.responses.create(**kwargs)
         _raise_if_unusable_parts(resp)
         usage = _openai_usage(resp)
         text = getattr(resp, "output_text", None) or ""
@@ -1306,7 +1602,12 @@ def complete_parts(
             cost_usd=llm_pricing.cost_for(route.model, usage) if usage is not None else None,
         )
 
-    return _guarded(feature, route, s, call)
+    estimate = 0
+    if route.provider == "foundry":
+        estimate = llm_ratelimit.estimate_request_tokens(
+            system, input_, tools or [], max_output_tokens=kwargs.get("max_output_tokens")
+        )
+    return _guarded(feature, route, s, call, estimate=estimate)
 
 
 class _ExtractBudgetReached(Exception):

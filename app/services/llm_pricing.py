@@ -27,6 +27,17 @@ Billing rules encoded per row:
   over the line. The plans reader packs groups under 240,000 tokens for
   exactly this reason.
 
+Microsoft Foundry (2026-12-21): gpt-6.2-sol and gpt-6.3-astra rows are
+STARTING values, not verified against Microsoft's price sheet (no official
+Foundry page listed them on that date). gpt-6.2-sol uses the third-party
+listed $2 input / $10 output and the higher of the two cached figures seen
+($0.20), so cost errs high. gpt-6.3-astra uses Microsoft's published GPT-6
+Astra Standard Global rates (the aggregators list 6.3 lower, at $8 / $40),
+so the AI Estimating spend cap trips early rather than late. Correct either
+from the Azure invoice with LLM_PRICES_JSON (no deploy): it is merged over
+PRICES and keyed by model OR deployment name, so a deployment named
+differently from its model still prices.
+
 Model matching: exact id, or a dated snapshot of it (`gpt-6-astra-2026-09-03`
 matches `gpt-6-astra`). The longest matching prefix wins. A suffix that is
 not a date (`gpt-6-astra-mini`) does NOT match, because a sibling model is a
@@ -67,22 +78,123 @@ PRICES: dict[str, ModelPrice] = {
         long_input_multiplier=Decimal(2),
         long_output_multiplier=Decimal("1.5"),
     ),
+    # Microsoft Foundry starting values (see the module docstring).
+    "gpt-6.3-astra": ModelPrice(
+        input=Decimal("10"),
+        cached_input=Decimal("1"),
+        output=Decimal("50"),
+        long_context_threshold=272_000,
+        long_input_multiplier=Decimal(2),
+        long_output_multiplier=Decimal("1.5"),
+    ),
+    "gpt-6.2-sol": ModelPrice(
+        input=Decimal("2"),
+        cached_input=Decimal("0.2"),
+        output=Decimal("10"),
+    ),
 }
+
+_PRICE_KEYS = frozenset({
+    "input", "cached_input", "output",
+    "long_context_threshold", "long_input_multiplier", "long_output_multiplier",
+})
+
+
+def _decimal(value: Any, name: str) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{name} must be a number")
+    try:
+        d = Decimal(str(value))
+    except Exception:  # noqa: BLE001 - InvalidOperation and friends
+        raise ValueError(f"{name} must be a number") from None
+    if not d.is_finite() or d < 0:
+        raise ValueError(f"{name} must be a number of 0 or more")
+    return d
+
+
+def parse_price_overrides(raw: str) -> dict[str, ModelPrice]:
+    """LLM_PRICES_JSON -> {lowercased model or deployment name: ModelPrice}.
+    Raises ValueError with a short reason on anything malformed (the config
+    validator turns that into a boot refusal)."""
+    import json
+
+    if not (raw or "").strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"not valid JSON ({exc.msg})") from None
+    if not isinstance(data, dict):
+        raise ValueError("must be a JSON object keyed by model name")
+    out: dict[str, ModelPrice] = {}
+    for name, row in data.items():
+        key = str(name).strip().lower()
+        if not key:
+            raise ValueError("a model name is empty")
+        if not isinstance(row, dict):
+            raise ValueError(f"{name}: must be an object")
+        unknown = set(row) - _PRICE_KEYS
+        if unknown:
+            raise ValueError(f"{name}: unknown key(s) {', '.join(sorted(unknown))}")
+        for required in ("input", "output"):
+            if required not in row:
+                raise ValueError(f"{name}: {required} is required")
+        threshold = row.get("long_context_threshold")
+        if threshold is not None and (
+            isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 1
+        ):
+            raise ValueError(f"{name}: long_context_threshold must be a positive whole number")
+        out[key] = ModelPrice(
+            input=_decimal(row["input"], f"{name}.input"),
+            cached_input=_decimal(row.get("cached_input", row["input"]), f"{name}.cached_input"),
+            output=_decimal(row["output"], f"{name}.output"),
+            long_context_threshold=threshold,
+            long_input_multiplier=_decimal(row.get("long_input_multiplier", 1), f"{name}.long_input_multiplier"),
+            long_output_multiplier=_decimal(row.get("long_output_multiplier", 1), f"{name}.long_output_multiplier"),
+        )
+    return out
+
+
+_overrides_cache: tuple[str, dict[str, ModelPrice]] | None = None
+
+
+def _price_table() -> dict[str, ModelPrice]:
+    """PRICES with LLM_PRICES_JSON merged over it (parsed once per value).
+    A settings or parse problem falls back to PRICES: the validator already
+    refused to boot on a malformed value, so this only guards tests and
+    odd environments."""
+    global _overrides_cache
+    try:
+        from app.core.config import get_settings
+
+        raw = get_settings().llm_prices_json or ""
+    except Exception:  # noqa: BLE001
+        return PRICES
+    if not raw.strip():
+        return PRICES
+    if _overrides_cache is None or _overrides_cache[0] != raw:
+        try:
+            _overrides_cache = (raw, parse_price_overrides(raw))
+        except ValueError:
+            _overrides_cache = (raw, {})
+    return {**PRICES, **_overrides_cache[1]}
 
 
 def price_for(model: str | None) -> ModelPrice | None:
-    """The price row for `model` (exact id or a dated snapshot), or None."""
+    """The price row for `model` (exact id or a dated snapshot), or None.
+    LLM_PRICES_JSON rows win over the built-in ones."""
     m = (model or "").strip().lower()
     if not m:
         return None
+    table = _price_table()
     best: str | None = None
-    for prefix in PRICES:
+    for prefix in table:
         if m == prefix or (
             m.startswith(prefix + "-") and m[len(prefix) + 1 : len(prefix) + 2].isdigit()
         ):
             if best is None or len(prefix) > len(best):
                 best = prefix
-    return PRICES[best] if best is not None else None
+    return table[best] if best is not None else None
 
 
 def _field(usage: Any, name: str) -> int:

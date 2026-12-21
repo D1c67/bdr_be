@@ -465,6 +465,8 @@ def _file_info(sb, file_row: dict) -> dict:
 def _settings_snapshot(s) -> dict:
     return {
         "openai_plans_model": s.openai_plans_model,
+        "foundry_plans_model": s.foundry_plans_model,
+        "plans_model_live": llm.plans_model(s),
         "plans_reader_reasoning_effort": s.plans_reader_reasoning_effort,
         "plans_reader_group_input_tokens": s.plans_reader_group_input_tokens,
         "plans_reader_ledger_max_tokens": s.plans_reader_ledger_max_tokens,
@@ -517,7 +519,7 @@ def create_run(
         "project_id": str(project_id) if project_id else None,
         "render_mode": mode,
         "reasoning_effort": s.plans_reader_reasoning_effort,
-        "model": s.openai_plans_model,
+        "model": llm.plans_model(s),
         "settings_snapshot": _settings_snapshot(s),
         "created_by": _uid(user),
     }
@@ -765,7 +767,7 @@ def estimate(sb, run: dict) -> dict:
     estimate is returned with the live cap."""
     s = get_settings()
     run = _load_run(sb, run)
-    model = run.get("model") or s.openai_plans_model
+    model = run.get("model") or llm.plans_model(s)
     in_m, out_m, threshold, priced = _prices(model)
     problems: list[str] = []
     if run.get("status") != "created":

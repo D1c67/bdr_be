@@ -41,8 +41,8 @@ def test_teams_defaults_per_role():
         "estimate_submitted", "revision_round", "drawing_changed", "personal",
     }
     assert _teams_events(IT) == {
-        "digest.bids_due_today", "go_no_go", "verify", "tech_outage", "security_alert",
-        "personal",
+        "digest.bids_due_today", "digest.ai_usage", "go_no_go", "verify", "tech_outage",
+        "security_alert", "personal",
     }
     assert _teams_events(ACC) == {"digest.auto_send", "personal"}
 
@@ -268,3 +268,16 @@ def test_digest_teams_lines_are_short():
         "#42 Tower · missing quotes, markups",
         "Depot · ready",
     ]
+
+
+def test_ai_usage_report_is_it_admin_teams_only():
+    event = nr.EVENT_BY_KEY["digest.ai_usage"]
+    assert event.group == "Daily reports"
+    assert event.audience == frozenset({IT}) and event.teams == frozenset({IT})
+    assert not event.email_available
+    assert nr.wants(IT, "digest.ai_usage", "teams")
+    assert not nr.wants(IT, "digest.ai_usage", "email")
+    for role in (EXE, EA, LAB, MAT, ACC):
+        assert not nr.wants(role, "digest.ai_usage", "teams")
+    with pytest.raises(nr.RoutingError):
+        nr.set_cell("it_admin", "digest.ai_usage", "email", True, "actor")

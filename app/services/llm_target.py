@@ -36,7 +36,7 @@ import threading
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
-from app.core.config import SELF_HOSTED_LLM_TARGETS, Settings, get_settings
+from app.core.config import HOSTED_LLM_TARGETS, SELF_HOSTED_LLM_TARGETS, Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,10 @@ TARGET_INFO: dict[str, dict[str, str]] = {
     "ec2": {"label": "EC2 box A", "detail": "g6.xlarge, us-west-2 (Oregon)"},
     "ec2b": {"label": "EC2 box B", "detail": "g7e.2xlarge, us-west-2 (Oregon)"},
     "ec2c": {"label": "EC2 box C", "detail": "g7e.2xlarge, us-east-1 (N. Virginia)"},
+    "foundry": {
+        "label": "Microsoft Foundry",
+        "detail": "Hosted by Microsoft (Azure); also serves AI Estimating",
+    },
 }
 
 _lock = threading.Lock()
@@ -79,6 +83,12 @@ def target_problem(target: str, s: Settings) -> str | None:
         return "Misconfigured: the endpoint has no https:// scheme."
     if url.startswith("http://") and s.is_production and not s.self_hosted_llm_allow_http:
         return "Misconfigured: plain http is not allowed in production."
+    if target in HOSTED_LLM_TARGETS:
+        if not (getattr(s, f"self_hosted_llm_{target}_api_key") or "").strip():
+            return "Not set up yet: the API has no key for this service."
+        if not model:
+            return "Not set up yet: the API does not know which deployment to use."
+        return None
     if not model:
         return "Not set up yet: the API does not know which model this box serves."
     return None
@@ -263,6 +273,8 @@ def probe(target: str, s: Settings | None = None) -> dict:
 
     s = s or get_settings()
     shifted = s.model_copy(update={"self_hosted_llm_target": target})
+    if target in HOSTED_LLM_TARGETS:
+        return _probe_hosted(shifted)
     route = llm.Route(
         provider="self_hosted",
         model=shifted.self_hosted_llm_target_model,
@@ -280,6 +292,65 @@ def probe(target: str, s: Settings | None = None) -> dict:
         "state": status.state if served or status.state != "ok" else "model_missing",
         "detail": detail,
         "latency_ms": status.latency_ms,
+    }
+
+
+def _probe_hosted(s: Settings) -> dict:
+    """Probe Microsoft Foundry with one tiny real request per deployment
+    (the general one and, when set, AI Estimating's). A model list would
+    only prove the key works; a deployment name typo or a deployment with no
+    quota left shows up only on a real call. Costs a few dozen tokens."""
+    import time
+
+    import openai
+
+    from app.services import llm, llm_errors, llm_ratelimit
+
+    deployments = [s.self_hosted_llm_target_model]
+    plans = (s.foundry_plans_model or "").strip()
+    if plans and plans not in deployments:
+        deployments.append(plans)
+    started = time.monotonic()
+    for deployment in deployments:
+        route = llm.Route(
+            provider="foundry",
+            model=deployment,
+            api_key=s.self_hosted_llm_api_key,
+            base_url=s.self_hosted_llm_base_url,
+        )
+        client = llm._client_for(route, s).with_options(
+            timeout=float(max(30, s.llm_health_probe_timeout_seconds)), max_retries=1
+        )
+        try:
+            client.responses.create(
+                model=deployment,
+                input="Reply with the single word OK.",
+                max_output_tokens=64,
+                reasoning={"effort": "low"},
+            )
+        except Exception as exc:  # noqa: BLE001 - every failure is the answer
+            if llm_ratelimit.is_rate_limited(exc):
+                # Reachable, key and deployment good, just busy this minute.
+                continue
+            status = getattr(exc, "status_code", None)
+            if status == 404:
+                state, detail = "model_missing", f"Connected, but there is no deployment named \u201c{deployment}\u201d."
+            elif isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError)):
+                state, detail = "unreachable", "Could not reach Microsoft Foundry."
+            elif status in (401, 403):
+                state, detail = "error", "Microsoft Foundry rejected the API key."
+            else:
+                kind = llm_errors.classify(exc)
+                state, detail = "error", f"Microsoft Foundry answered with an error ({kind})."
+            return {
+                "state": state,
+                "detail": detail,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+            }
+    return {
+        "state": "ok",
+        "detail": "Connected. Every deployment answered.",
+        "latency_ms": int((time.monotonic() - started) * 1000),
     }
 
 

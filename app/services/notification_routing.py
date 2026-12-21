@@ -90,6 +90,13 @@ EVENTS: tuple[Event, ...] = (
         audience=frozenset({EXE, EA, IT, ACC}),
         teams=frozenset({EA, ACC}),
     ),
+    Event(
+        "digest.ai_usage", "Daily reports", "AI usage and cost",
+        "The 5:50 AM weekday report of the prior day's AI tokens and cost.",
+        audience=frozenset({IT}),
+        teams=frozenset({IT}),
+        email_available=False,
+    ),
     # ── Bidding ──
     Event(
         "go_no_go", "Bidding", "Waiting on Go/No-Go",
