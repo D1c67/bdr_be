@@ -27,7 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from app.core.config import get_settings
 from app.core.deps import CurrentUser, get_current_user, require_internal, require_role
 from app.core.ratelimit import outbound_email_rate_limit
-from app.core.roles import INTERNAL_ROLES, Role
+from app.core.roles import INTERNAL_ROLES, VERIFY_GRANTABLE_ROLES, Role
 from app.core.supabase_client import get_supabase
 from app.services import graph_email, invite_email, teams_alerts
 from app.services.email_branding import (
@@ -648,7 +648,8 @@ def update_user(
     is_dev: bool | None = None,
     admin: CurrentUser = Depends(_MANAGE_USERS),
 ):
-    """Edit another user's account: name, login email, role, enabled, dev flag.
+    """Edit another user's account: name, login email, role, enabled, dev flag,
+    Verify access (`can_verify`, 0231).
 
     Role/is_active/is_dev are accepted BOTH as query params (the original wire
     format, still used by older callers) and in the JSON body; the body wins when
@@ -686,10 +687,12 @@ def update_user(
     if is_self and (
         (role is not None and role.value != target.get("role"))
         or (is_dev is not None and is_dev != bool(target.get("is_dev")))
+        or (edit.can_verify is not None and edit.can_verify != bool(target.get("can_verify")))
     ):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
-            "You cannot change your own role or dev access. Another admin must do it.",
+            "You cannot change your own role, dev access or Verify access. "
+            "Another admin must do it.",
             headers={"X-Error-Code": "self_privilege_change"},
         )
     _guard_admin_coverage(target, role=role, is_active=is_active)
@@ -737,6 +740,22 @@ def update_user(
         # refusal above says can never exist.
         patch["rfp_mailboxes"] = []
 
+    # Verify granted to one writer (0231). Executive and IT Admin verify by
+    # role already; the accountant and the estimator may never verify.
+    if edit.can_verify is not None:
+        if edit.can_verify and effective not in VERIFY_GRANTABLE_ROLES:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "Verify access can only be granted to an Estimating Admin or an "
+                "Estimating Engineer. Executives and IT Admins already have it.",
+                headers={"X-Error-Code": "can_verify_role"},
+            )
+        patch["can_verify"] = edit.can_verify
+    elif role is not None and effective not in VERIFY_GRANTABLE_ROLES and target.get("can_verify"):
+        # Moving to a role that cannot hold the grant drops it, so it never
+        # comes back silently on a later move to a writer role.
+        patch["can_verify"] = False
+
     # GoTrue stores addresses lowercased; normalize to match so the profile row
     # and the auth identity can never drift apart (the email-ingest matcher and
     # the login lookup both key off the address).
@@ -779,6 +798,14 @@ def update_user(
             "profile",
             user_id,
             {"from": target.get("rfp_mailboxes") or [], "to": patch["rfp_mailboxes"]},
+        )
+    if "can_verify" in patch and patch["can_verify"] != bool(target.get("can_verify")):
+        audit(
+            admin.id,
+            "user.verify_granted" if patch["can_verify"] else "user.verify_revoked",
+            "profile",
+            user_id,
+            {"email": target.get("email"), "role": effective.value},
         )
     if new_email is not None:
         _notify_old_email(target, new_email, admin_id=admin.id)

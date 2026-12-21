@@ -96,6 +96,18 @@ AMOUNT_KEYS = ("material", "gear", "underground", "low_voltage", "labor")
 _SECTION_AMOUNT_KEYS = ("gear", "underground", "low_voltage")
 
 
+
+def _is_verifier(role: Role | str | None, verifier: bool | None) -> bool:
+    """The caller's Verify standing: the router passes `verifier`
+    (CurrentUser.is_verifier, which honours a per-person grant, 0231); a
+    caller that does not falls back to the role alone."""
+    if verifier is not None:
+        return verifier
+    try:
+        return Role(role) in VERIFY_ROLES if role else False
+    except ValueError:
+        return False
+
 def resolved_verify_numbers(originals: dict, verification: dict) -> dict[str, Decimal | None]:
     """Pure: the ten pricing figures (labor/residual-materials/section costs +
     the five markups) after the verify step. A COMMITTED snapshot is read as-is
@@ -1118,6 +1130,8 @@ def set_gc_amounts(
     amounts: dict[str, Decimal | None],
     user_id: str,
     role: Role | str | None = None,
+    *,
+    verifier: bool | None = None,
 ) -> dict:
     """Set (or clear, with None) one GC's proposal amount overrides (keys
     material / gear / underground / low_voltage / labor; full replace). Allowed
@@ -1160,7 +1174,11 @@ def set_gc_amounts(
     # 'verify' but must not reopen a change an Executive has yet to decide.
     if link.get("pricing_approval_status") == "pending":
         raise ProposalSendError(PENDING_APPROVAL_MESSAGE)
-    if revision is None and bid_has_gone_out(sb, project_id, head) and role not in VERIFY_ROLES:
+    if (
+        revision is None
+        and bid_has_gone_out(sb, project_id, head)
+        and not _is_verifier(role, verifier)
+    ):
         raise ProposalSendError(
             "Pricing for a GC added after the bid went out needs executive approval. "
             "Use Send proposal in the GC list."
@@ -1221,6 +1239,8 @@ def request_gc_pricing_change(
     note: str | None,
     user_id: str,
     role: Role | str,
+    *,
+    verifier: bool | None = None,
 ) -> list[dict]:
     """The sender's price change for a GC added after the bid went out.
 
@@ -1251,7 +1271,7 @@ def request_gc_pricing_change(
         )
     assert_section_overrides_allowed(_pricing_basis_for(project_id), amounts)
 
-    auto_approved = role in VERIFY_ROLES
+    auto_approved = _is_verifier(role, verifier)
     now = datetime.now(timezone.utc).isoformat()
     new_columns = {
         **_override_columns(amounts),

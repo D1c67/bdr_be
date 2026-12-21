@@ -13,14 +13,14 @@ import logging
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 
 from app.core.config import get_settings
-from app.core.deps import CurrentUser, get_current_user, require_role, require_writer
+from app.core.deps import CurrentUser, get_current_user, require_verifier, require_writer
 from app.core.ratelimit import (
     ai_rate_limit,
     gc_pricing_request_rate_limit,
     outbound_email_rate_limit,
 )
 from app.core.revision_context import require_revision_context
-from app.core.roles import INTERNAL_ROLES, VERIFY_ROLES
+from app.core.roles import INTERNAL_ROLES
 from app.core.supabase_client import get_supabase
 from app.models.schemas import (
     ProposalAmountsIn,
@@ -495,7 +495,8 @@ def set_proposal_amounts(
 ):
     try:
         return proposal_send.set_gc_amounts(
-            project_id, gc_id, _amounts(body), user.id, role=user.role
+            project_id, gc_id, _amounts(body), user.id, role=user.role,
+            verifier=user.is_verifier,
         )
     except ProposalSendError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
@@ -522,7 +523,8 @@ def request_proposal_amounts_change(
     auto-approved."""
     try:
         return proposal_send.request_gc_pricing_change(
-            project_id, gc_id, _amounts(body), body.note, user.id, user.role
+            project_id, gc_id, _amounts(body), body.note, user.id, user.role,
+            verifier=user.is_verifier,
         )
     except ProposalSendError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
@@ -533,7 +535,7 @@ def approve_proposal_amounts_change(
     project_id: str,
     gc_id: str,
     body: ProposalAmountsRequestIn,
-    user: CurrentUser = Depends(require_role(*VERIFY_ROLES)),
+    user: CurrentUser = Depends(require_verifier),
 ):
     """Executive approval; the posted figures replace the requested ones."""
     try:
@@ -549,7 +551,7 @@ def reject_proposal_amounts_change(
     project_id: str,
     gc_id: str,
     body: ProposalAmountsRejectIn,
-    user: CurrentUser = Depends(require_role(*VERIFY_ROLES)),
+    user: CurrentUser = Depends(require_verifier),
 ):
     """Executive rejection; the GC goes back to the project figures."""
     try:

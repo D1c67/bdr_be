@@ -14,7 +14,7 @@ from typing import Any
 
 from app.core.roles import Role
 from app.core.supabase_client import get_supabase
-from app.services import notification_email, teams_alerts
+from app.services import notification_email, notification_routing, teams_alerts
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,37 @@ def deliver(rows: list[dict], *, email: bool = True) -> None:
         logger.exception("Teams alert queue failed")
     if email:
         notification_email.queue(rows)
+
+
+def _with_granted_verifiers(
+    sb, users: list[dict], roles: Iterable[Role], type_: str, metadata: dict | None
+) -> list[dict]:
+    """Add the writers granted Verify (profiles.can_verify, 0231) to an
+    Executive broadcast of a Verify alert, once each. Any other broadcast is
+    returned unchanged. A failed read (say, a database without 0231) keeps the
+    role recipients: the alert must still reach the Executives."""
+    if Role.EXECUTIVE not in set(roles) or not notification_routing.is_verifier_alert(
+        type_, metadata
+    ):
+        return users
+    try:
+        granted = (
+            sb.table("profiles")
+            .select("id, role, can_verify")
+            .eq("can_verify", True)
+            .eq("is_active", True)
+            .execute()
+        ).data or []
+    except Exception:  # noqa: BLE001 - the Executives' alert must still go out
+        logger.warning("Granted-verifier lookup failed (type=%s)", type_, exc_info=True)
+        return users
+    seen = {u["id"] for u in users}
+    extra = [
+        {"id": g["id"]}
+        for g in granted
+        if notification_routing.is_granted_verifier(g) and g["id"] not in seen
+    ]
+    return users + extra
 
 
 def notify_role(
@@ -92,6 +123,7 @@ def notify_role(
         .eq("is_active", True)
         .execute()
     ).data or []
+    users = _with_granted_verifiers(sb, users, (role,), type_, metadata)
     if not users:
         return
     rows = [
@@ -146,6 +178,7 @@ def notify_roles(
         .eq("is_active", True)
         .execute()
     ).data or []
+    users = _with_granted_verifiers(sb, users, wanted, type_, metadata)
     if not users:
         return
     rows = [

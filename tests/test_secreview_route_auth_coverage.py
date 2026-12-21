@@ -43,6 +43,7 @@ PUBLIC_ROUTES = {
 ROLE_GATES = {
     deps.require_internal,
     deps.require_writer,
+    deps.require_verifier,
     deps.require_dev,
     deps.require_pm_read,
     deps.require_pm_write,

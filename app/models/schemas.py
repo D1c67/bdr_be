@@ -76,6 +76,9 @@ class ProfileOut(BaseModel):
     # the column is deployed, and because empty is the safe direction: the
     # person then sees only the shared mailboxes.
     rfp_mailboxes: list[str] = Field(default_factory=list)
+    # Verify granted to this writer by an admin (migration 0231). Defaults
+    # false so reads degrade gracefully before the column is deployed.
+    can_verify: bool = False
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -123,6 +126,10 @@ class AdminUpdateUserIn(BaseModel):
     # None leaves the mapping alone; [] clears it. The router refuses the list
     # for an external estimator, since that role never reaches the queue.
     rfp_mailboxes: list[str] | None = None
+    # Grant or revoke Verify for this writer (0231). Only on a role that does
+    # not already verify (not Executive / IT Admin) and is a writer (not the
+    # accountant or the estimator); never on your own account.
+    can_verify: bool | None = None
 
     @field_validator("full_name")
     @classmethod

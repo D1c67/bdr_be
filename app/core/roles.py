@@ -36,8 +36,26 @@ WRITER_ROLES = frozenset(
 INTERNAL_ROLES = WRITER_ROLES | {Role.ACCOUNTANT}
 
 # Only these roles may edit/commit the Verify step. Executive is the verifier;
-# IT Admin is retained as the system/superuser override.
+# IT Admin is retained as the system/superuser override. A single writer can
+# also be granted Verify (is_verifier below); gate on is_verifier, not this set.
 VERIFY_ROLES = frozenset({Role.EXECUTIVE, Role.IT_ADMIN})
+
+# Writers who may be GRANTED Verify one person at a time (profiles.can_verify,
+# 0231): every writer that does not already hold it by role. The accountant
+# (read-only) and the estimator (external) can never verify.
+VERIFY_GRANTABLE_ROLES = WRITER_ROLES - VERIFY_ROLES
+
+
+def is_verifier(role: Role | str | None, can_verify: bool = False) -> bool:
+    """Whether this person may edit/commit Verify and approve pricing changes:
+    a Verify role, or a writer an admin granted it to (profiles.can_verify)."""
+    try:
+        r = Role(role) if role else None
+    except ValueError:
+        return False
+    if r is None:
+        return False
+    return r in VERIFY_ROLES or (bool(can_verify) and r in VERIFY_GRANTABLE_ROLES)
 
 # Who may RENAME, reorder or retire a material category (the Contacts →
 # Categories tab). ADDING one is open to every writer — the BOQ and PM panels

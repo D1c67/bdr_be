@@ -12,9 +12,9 @@ import logging
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 
-from app.core.deps import CurrentUser, require_internal, require_role, require_writer
+from app.core.deps import CurrentUser, require_internal, require_verifier, require_writer
 from app.core.ratelimit import outbound_email_rate_limit
-from app.core.roles import ACTUAL_BID_VIEWER_ROLES, VERIFY_ROLES
+from app.core.roles import ACTUAL_BID_VIEWER_ROLES
 from app.models.schemas import (
     ProjectUpdate,
     ProposalRevisionGcsIn,
@@ -194,7 +194,7 @@ def approve_revision_costs(
     revision_id: str,
     background: BackgroundTasks,
     body: VerifyOverrideIn | None = None,
-    user: CurrentUser = Depends(require_role(*VERIFY_ROLES)),
+    user: CurrentUser = Depends(require_verifier),
 ):
     """The Executive's approval of the revised costs, inside the revision:
     re-commits the pricing snapshot (the Verify commit, with its optional

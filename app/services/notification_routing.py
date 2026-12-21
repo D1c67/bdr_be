@@ -29,7 +29,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from app.core.roles import Role
+from app.core.roles import VERIFY_GRANTABLE_ROLES, Role
 from app.core.supabase_client import get_supabase
 
 logger = logging.getLogger(__name__)
@@ -403,6 +403,41 @@ def wants(role: str | Role | None, event_key: str, channel: str) -> bool:
 def wants_row(role: str | Role | None, row: dict, channel: str) -> bool:
     """`wants` for a notification row."""
     return wants(role, event_for(row.get("type"), row.get("metadata")), channel)
+
+
+# ── Granted verifiers (profiles.can_verify, 0231) ────────────────────────────
+# A writer granted Verify gets the Executive's Verify alerts: the project
+# reached Verify, pricing needs re-verifying, a GC price change or revised
+# costs need approval. Mark-submitted permission requests share the
+# approval_requested event but are not Verify work, so that event is matched
+# by type, not by key.
+VERIFIER_EVENTS = frozenset({"verify", "reverify_required", "revision_approval"})
+VERIFIER_TYPES = frozenset({"gc_pricing.approval_requested"})
+
+
+def is_verifier_alert(type_: str | None, metadata: dict | None = None) -> bool:
+    """Whether a notification is one of the Executive's Verify alerts."""
+    return (type_ or "") in VERIFIER_TYPES or event_for(type_, metadata) in VERIFIER_EVENTS
+
+
+def is_granted_verifier(profile: dict | None) -> bool:
+    """A profile holding Verify by grant (not by role)."""
+    if not profile or not profile.get("can_verify"):
+        return False
+    try:
+        return Role(profile.get("role")) in VERIFY_GRANTABLE_ROLES
+    except ValueError:
+        return False
+
+
+def routing_role(profile: dict | None, row: dict) -> str | None:
+    """The role whose email/Teams settings decide this row for this person.
+    A granted verifier is routed as an Executive for the Verify alerts, so
+    they arrive on the same channels the Executives get them on."""
+    role = (profile or {}).get("role")
+    if is_granted_verifier(profile) and is_verifier_alert(row.get("type"), row.get("metadata")):
+        return EXE.value
+    return role
 
 
 # ── Settings grid ────────────────────────────────────────────────────────────

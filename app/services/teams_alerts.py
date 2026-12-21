@@ -114,7 +114,7 @@ def _run(rows: list[dict]) -> None:
         user_ids = sorted({r["user_id"] for r in rows})
         profiles = (
             sb.table("profiles")
-            .select("id, full_name, email, role, is_active")
+            .select("*")  # `*`: can_verify (0231) may not exist yet
             .in_("id", user_ids)
             .execute()
         ).data or []
@@ -156,7 +156,10 @@ def _send_row(
     state = state_by_user.get(user_id) or {}
     if state.get("enabled") is False:
         return
-    if not notification_routing.wants_row(profile.get("role"), row, "teams"):
+    # routing_role: a writer granted Verify is routed as an Executive for
+    # the Verify alerts (0231).
+    routed_as = notification_routing.routing_role(profile, row)
+    if not notification_routing.wants_row(routed_as, row, "teams"):
         return
     type_ = row.get("type") or ""
     heading, cta_label = notification_email._meta(type_)

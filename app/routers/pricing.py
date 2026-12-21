@@ -5,9 +5,9 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 
-from app.core.deps import CurrentUser, get_current_user, require_role, require_writer
+from app.core.deps import CurrentUser, get_current_user, require_verifier, require_writer
 from app.core.revision_context import require_revision_context
-from app.core.roles import INTERNAL_ROLES, VERIFY_ROLES, Role
+from app.core.roles import INTERNAL_ROLES, Role
 from app.core.supabase_client import get_supabase
 from app.models.schemas import LaborReviewIn, MarkupIn, VerifyOverrideIn
 from app.services import vendor_selection, workflow
@@ -641,7 +641,7 @@ def _deltas(body: VerifyOverrideIn, project_id: str) -> dict:
 def edit_verify(
     project_id: str,
     body: VerifyOverrideIn,
-    user: CurrentUser = Depends(require_role(*VERIFY_ROLES)),
+    user: CurrentUser = Depends(require_verifier),
 ):
     """Save the (uncommitted) verify-step numbers. Only the Executive (or IT Admin
     override) may touch the verify figures; the snapshot becomes immutable once
@@ -666,7 +666,7 @@ def edit_verify(
 def commit_verify(
     project_id: str,
     body: VerifyOverrideIn | None = None,
-    user: CurrentUser = Depends(require_role(*VERIFY_ROLES)),
+    user: CurrentUser = Depends(require_verifier),
     background: BackgroundTasks = None,
 ):
     """The Executive finalizes and commits pricing — required before send-out.

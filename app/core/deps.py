@@ -23,6 +23,7 @@ from app.core.roles import (
     WRITER_ROLES,
     Role,
 )
+from app.core.roles import is_verifier as _is_verifier
 from app.core.security import decode_token
 from app.core.supabase_client import get_supabase
 
@@ -67,6 +68,14 @@ class CurrentUser:
     # the users the unit tests build by hand, which is the safe direction: an
     # empty tuple sees only the shared mailboxes.
     rfp_mailboxes: tuple[str, ...] = ()
+    # profiles.can_verify (0231): an admin granted this writer Verify. Read
+    # through `is_verifier`, which also covers the Verify roles. False for
+    # the impersonated estimator and for hand-built test users.
+    can_verify: bool = False
+
+    @property
+    def is_verifier(self) -> bool:
+        return _is_verifier(self.role, self.can_verify)
 
 
 def get_current_user(
@@ -102,10 +111,10 @@ def get_current_user(
     resp = (
         get_supabase()
         .table("profiles")
-        .select(
-            "id, email, role, is_active, is_dev, mfa_enrolled, "
-            "invite_accepted_at, rfp_mailboxes"
-        )
+        # `*` rather than a column list: a column a later migration adds
+        # (can_verify, 0231) must not 500 every request on a database that
+        # has not run it yet. Missing columns read as their safe default.
+        .select("*")
         .eq("id", user_id)
         .single()
         .execute()
@@ -171,6 +180,7 @@ def get_current_user(
             for m in (profile.get("rfp_mailboxes") or [])
             if isinstance(m, str) and m.strip()
         ),
+        can_verify=bool(profile.get("can_verify", False)),
     )
 
 
@@ -286,6 +296,16 @@ async def require_writer(
     """
     if user.role not in WRITER_ROLES:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Read-only or insufficient role")
+    return user
+
+
+async def require_verifier(
+    user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    """Allow whoever may edit/commit Verify and approve pricing changes: the
+    Executive, the IT Admin override, or a writer granted Verify (0231)."""
+    if not user.is_verifier:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Insufficient role")
     return user
 
 
