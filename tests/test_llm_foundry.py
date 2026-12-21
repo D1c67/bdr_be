@@ -355,17 +355,30 @@ def test_bucket_paces_admissions(env):
     s = _s(foundry_tokens_per_minute=60_000, foundry_interactive_reserve_fraction=0.0)
     kw = dict(base_url=FOUNDRY_URL, model="gpt-6.2-sol", tier="interactive", s=s)
     deadline = env.clock.t + 600
-    assert llm_ratelimit.admit(estimate=60_000, deadline=deadline, **kw) == 0.0
+    assert llm_ratelimit.admit(estimate=30_000, deadline=deadline, **kw) == 0.0
+    assert llm_ratelimit.admit(estimate=30_000, deadline=deadline, **kw) == 0.0
     # Bucket empty: 30k tokens refill at 1k/s, so the next 30k waits ~30 s.
     waited = llm_ratelimit.admit(estimate=30_000, deadline=deadline, **kw)
     assert 29.0 <= waited <= 31.0
+
+
+def test_oversized_request_reserves_half_the_bucket(env):
+    s = _s(foundry_tokens_per_minute=60_000, foundry_interactive_reserve_fraction=0.0)
+    kw = dict(base_url=FOUNDRY_URL, model="gpt-6.2-sol", tier="interactive", s=s)
+    deadline = env.clock.t + 600
+    # Bigger than the whole bucket: admitted against half of it, at once ...
+    assert llm_ratelimit.admit(estimate=500_000, deadline=deadline, **kw) == 0.0
+    # ... and the other half is still there for the next call.
+    assert llm_ratelimit.admit(estimate=30_000, deadline=deadline, **kw) == 0.0
 
 
 def test_background_cannot_use_interactive_reserve(env):
     s = _s(foundry_tokens_per_minute=100_000, foundry_interactive_reserve_fraction=0.2)
     common = dict(base_url=FOUNDRY_URL, model="gpt-6.2-sol", s=s)
     deadline = env.clock.t + 600
-    assert llm_ratelimit.admit(estimate=80_000, tier="job", deadline=deadline, **common) == 0.0
+    # 80k usable by background; one call reserves at most half of it.
+    assert llm_ratelimit.admit(estimate=40_000, tier="job", deadline=deadline, **common) == 0.0
+    assert llm_ratelimit.admit(estimate=40_000, tier="job", deadline=deadline, **common) == 0.0
     # 20k left = exactly the reserve: interactive gets in at once ...
     assert llm_ratelimit.admit(estimate=10_000, tier="interactive", deadline=deadline, **common) == 0.0
     # ... while a background call must wait for the refill.
@@ -375,9 +388,10 @@ def test_background_cannot_use_interactive_reserve(env):
 def test_pacing_past_deadline_raises(env):
     s = _s(foundry_tokens_per_minute=60_000)
     kw = dict(base_url=FOUNDRY_URL, model="gpt-6.2-sol", tier="interactive", s=s)
-    llm_ratelimit.admit(estimate=60_000, deadline=env.clock.t + 600, **kw)
+    llm_ratelimit.admit(estimate=30_000, deadline=env.clock.t + 600, **kw)
+    llm_ratelimit.admit(estimate=30_000, deadline=env.clock.t + 600, **kw)
     with pytest.raises(llm_ratelimit.LlmRateLimited):
-        llm_ratelimit.admit(estimate=60_000, deadline=env.clock.t + 5, **kw)
+        llm_ratelimit.admit(estimate=30_000, deadline=env.clock.t + 5, **kw)
 
 
 def test_observe_lowers_bucket_from_server_header(env):
@@ -460,3 +474,42 @@ def test_price_overrides_json(monkeypatch):
 def test_bad_foundry_config_refuses_to_boot(over):
     with pytest.raises(ValueError):
         _s(**over)
+
+
+def test_observe_can_raise_the_bucket(env):
+    s = _s(foundry_tokens_per_minute=60_000, foundry_interactive_reserve_fraction=0.0)
+    kw = dict(base_url=FOUNDRY_URL, model="gpt-6.2-sol", s=s)
+    deadline = env.clock.t + 600
+    llm_ratelimit.admit(estimate=30_000, tier="interactive", deadline=deadline, **kw)
+    llm_ratelimit.admit(estimate=30_000, tier="interactive", deadline=deadline, **kw)
+    # Our estimates ran high: the server says most of the minute is unused.
+    llm_ratelimit.observe(headers={"x-ratelimit-remaining-tokens": "55000"}, **kw)
+    assert llm_ratelimit.admit(estimate=30_000, tier="interactive", deadline=deadline, **kw) == 0.0
+
+
+def test_go_duration_reset_headers():
+    exc = _http_error(
+        openai.RateLimitError, 429,
+        headers={"x-ratelimit-reset-tokens": "1m30s", "x-ratelimit-reset-requests": "120ms"},
+    )
+    assert llm_ratelimit.retry_after_seconds(exc) == 90.0
+    assert llm_ratelimit._seconds("6m0s") == 360.0
+    assert llm_ratelimit._seconds("nonsense") is None
+
+
+def test_pipeline_tier_has_its_own_short_budget(monkeypatch, env):
+    errors = [_rate_limited("20") for _ in range(5)]
+    client = _install(monkeypatch, FakeFoundry(*errors))
+    s = _s(llm_rate_limit_max_wait_pipeline_seconds=30)
+    with llm_gate.tier(llm_gate.TIER_PIPELINE), pytest.raises(llm_ratelimit.LlmRateLimited):
+        llm.complete_text("translate", system="s", messages=[{"role": "user", "content": "x"}], settings=s)
+    assert len(client.calls) == 2  # 20 s waited, the next 20 s would pass 30 s
+
+
+def test_rfp_lease_covers_foundry_call_and_pipeline_wait():
+    s = _s(
+        llm_background_wait_seconds=180,
+        foundry_timeout_seconds=400,
+        llm_rate_limit_max_wait_pipeline_seconds=30,
+    )
+    assert s.rfp_email_ingestion_lease_seconds >= 180 + 30 + 400

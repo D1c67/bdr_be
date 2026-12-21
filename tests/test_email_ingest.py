@@ -387,6 +387,26 @@ def test_out_of_tokens_burns_no_attempts_and_notifies_once(db, use_settings, mon
     assert notified == ["email_ingest.llm_outage"]
 
 
+def test_rate_limited_r3_waits_without_spending_an_attempt(db, use_settings, monkeypatch):
+    """Owner rule (2026-12-21): a provider rate limit never pushes an email
+    toward `failed`; it waits and halts R3 for the rest of the sweep."""
+    from app.services.llm_ratelimit import LlmRateLimited
+
+    use_settings(email_match_max_attempts=1)
+
+    def _limited(subject, candidates):
+        raise LlmRateLimited()
+
+    monkeypatch.setattr(email_ingest.openai_text, "match_subject_to_project", _limited)
+    monkeypatch.setattr(email_ingest, "notify_role", lambda *a, **k: None)
+
+    email = _seed(db, _email(status="id_r3", subject="whatever"))
+    assert email_ingest._process_email(db, dict(email)) == "llm_down"
+    row = _row(db)
+    assert row["status"] == "id_r3" and row["attempts"] == 0
+    assert row["next_attempt_at"] is not None
+
+
 def test_transient_r3_failure_backs_off_then_fails_at_max(db, use_settings, monkeypatch):
     use_settings(email_match_max_attempts=2)
 

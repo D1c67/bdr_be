@@ -736,6 +736,18 @@ def _step_r3(sb, email: dict) -> tuple[str | None, bool]:
                 user_message(exc, llm.active_model("email_match", settings)),
             )
             return None, True
+        from app.services.llm_ratelimit import LlmRateLimited
+
+        if isinstance(exc, LlmRateLimited):
+            # The AI provider's per-minute limit, not a problem with this
+            # email: try again shortly without spending an attempt, so a rate
+            # limit can never push an email to `failed` (owner rule).
+            _cas(sb, email["id"], "id_r3", {
+                "next_attempt_at": (
+                    _now() + timedelta(seconds=settings.llm_rate_limit_requeue_seconds)
+                ).isoformat(),
+            })
+            return None, True
         _retry_or_fail(sb, email, "id_r3", exc)
         return None, False
 

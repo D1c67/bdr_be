@@ -44,6 +44,7 @@ from __future__ import annotations
 import logging
 import math
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -68,8 +69,11 @@ _RETRY_AFTER_MAX_SECONDS = 120.0
 # the bucket is re-synced from the server's own count after every call.
 _CHARS_PER_TOKEN = 4
 _IMAGE_TOKENS = 1_600
-_FILE_BYTES_PER_TOKEN = 10
-_FILE_MAX_TOKENS = 250_000
+# A PDF's bytes are mostly fonts, images and structure: a text-heavy page is
+# roughly 3 KB of file for 500-800 tokens. Over-estimating only slows pacing
+# a little (the server count corrects it); this keeps it in the right range.
+_FILE_BYTES_PER_TOKEN = 40
+_FILE_MAX_TOKENS = 100_000
 
 _RATE_LIMITED_MESSAGE = (
     "The AI service is at its per-minute usage limit right now. This request "
@@ -119,20 +123,26 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return str(value).strip() if value is not None else None
 
 
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
+_DURATION_UNITS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+
+
 def _seconds(value: str | None) -> float | None:
-    """A Retry-After style value in seconds ('12', '1.5', '6s', '250ms'),
-    or None when absent or unparseable. HTTP-date values are ignored."""
+    """A Retry-After style value in seconds: a bare number ('12', '1.5') or a
+    Go-style duration as OpenAI sends in x-ratelimit-reset-* ('6s', '250ms',
+    '6m0s', '1h2m3.5s'). None when absent or unparseable (HTTP-date values
+    are ignored)."""
     if not value:
         return None
     v = value.strip().lower()
     try:
-        if v.endswith("ms"):
-            return max(0.0, float(v[:-2]) / 1000.0)
-        if v.endswith("s"):
-            return max(0.0, float(v[:-1]))
         return max(0.0, float(v))
     except ValueError:
+        pass
+    parts = _DURATION_PART.findall(v)
+    if not parts or "".join(n + u for n, u in parts) != v:
         return None
+    return sum(float(n) * _DURATION_UNITS[u] for n, u in parts)
 
 
 def retry_after_seconds(exc: BaseException) -> float | None:
@@ -166,6 +176,8 @@ def retry_delay(exc: BaseException, attempt: int) -> float:
 def max_wait_seconds(tier: str, s: Settings) -> float:
     if tier == llm_gate.TIER_INTERACTIVE:
         return float(s.llm_rate_limit_max_wait_interactive_seconds)
+    if tier == llm_gate.TIER_PIPELINE:
+        return float(s.llm_rate_limit_max_wait_pipeline_seconds)
     return float(s.llm_rate_limit_max_wait_background_seconds)
 
 
@@ -289,9 +301,10 @@ def admit(
     bucket is short or blocked by a recent 429. Returns the seconds waited.
     Raises LlmRateLimited when the wait would pass `deadline` (monotonic).
 
-    A request bigger than the bucket itself is admitted once the bucket is
-    full (it would never fit otherwise; Azure decides). Background tiers
-    keep FOUNDRY_INTERACTIVE_RESERVE_FRACTION of the bucket free."""
+    A request bigger than half the usable bucket reserves half of it (it
+    would otherwise wait for a full bucket and starve; Azure decides).
+    Background tiers keep FOUNDRY_INTERACTIVE_RESERVE_FRACTION of the bucket
+    free."""
     tpm = tokens_per_minute(model, s)
     reserve_fraction = 0.0 if tier == llm_gate.TIER_INTERACTIVE else float(s.foundry_interactive_reserve_fraction)
     waited = 0.0
@@ -303,7 +316,11 @@ def admit(
             now = time.monotonic()
             b.refill(now)
             floor = b.capacity * reserve_fraction
-            need = min(float(estimate), b.capacity - floor)
+            # A request bigger than half the bucket is admitted against half
+            # of it: otherwise it would need a completely full bucket and
+            # starve under steady traffic. Azure has the final say (a 429 is
+            # waited out like any other).
+            need = min(float(estimate), (b.capacity - floor) / 2.0)
             if now >= b.blocked_until and b.tokens - need >= floor:
                 b.tokens -= need
                 return waited
@@ -325,8 +342,10 @@ def admit(
 
 def observe(*, base_url: str, model: str, headers: Mapping[str, str] | None, s: Settings) -> None:
     """Re-sync the bucket from the server's remaining-token count after a
-    response (it covers every worker and client sharing the deployment).
-    Only ever lowers the local view: a stale header must not refill it."""
+    response. The server's number is the truth: it covers every worker and
+    client sharing the deployment, and it already includes every request
+    admitted so far (Azure counts at admission), so it may raise the local
+    view (our estimates ran high) as well as lower it."""
     if not headers:
         return
     remaining = _header(headers, "x-ratelimit-remaining-tokens")
@@ -340,8 +359,11 @@ def observe(*, base_url: str, model: str, headers: Mapping[str, str] | None, s: 
         b = _bucket(base_url, model, tokens_per_minute(model, s))
         if b is None:
             return
-        b.refill(time.monotonic())
-        b.tokens = max(0.0, min(b.tokens, value))
+        now = time.monotonic()
+        if now < b.blocked_until:
+            return  # a fresh 429 outranks an older response's count
+        b.refill(now)
+        b.tokens = max(0.0, min(b.capacity, value))
 
 
 def note_rate_limited(*, base_url: str, model: str, delay: float, s: Settings) -> None:

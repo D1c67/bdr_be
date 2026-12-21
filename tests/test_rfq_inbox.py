@@ -1070,3 +1070,83 @@ def test_check_quotes_route_passes_partial_run_notices_through(monkeypatch, chec
         rfqs_router.rfq_inbox, "check_project_quotes", lambda pid: payload
     )
     assert rfqs_router.check_quotes("p1", _writer())["errors"] == payload["errors"]
+
+
+# ── Rate limits (Microsoft Foundry, 2026-12-21) ────────────────────────────────
+# A rate limit never fails a quote: the reply is marked RATE_LIMITED_NOTE and
+# the poller re-reads it on a later tick through refetch_reply_files.
+
+
+def test_rate_limited_extraction_is_marked_for_automatic_retry(db, link_env, monkeypatch):
+    from app.services.llm_ratelimit import LlmRateLimited
+
+    monkeypatch.setattr(
+        cloud_links, "fetch",
+        lambda link, max_bytes: cloud_links.FetchedFile(
+            "CODALE QUOTE.pdf", PDF_BYTES, "application/pdf"
+        ),
+    )
+
+    def _limited(content, filename, ctx):
+        raise LlmRateLimited()
+
+    monkeypatch.setattr(rfq_inbox, "extract_quote_from_pdf", _limited)
+    rfq_inbox._ingest_message(db, _link_msg(), {"conv-1": SEND})
+    [message] = db.tables["rfq_messages"]
+    assert message["extraction_status"] == "failed"
+    assert message["extraction_error"] == rfq_inbox.RATE_LIMITED_NOTE
+    assert db.tables.get("quotes", []) == []
+
+
+def _limited_row(mid, created_at="2099-01-01T00:00:00+00:00", **over):
+    row = {
+        "id": mid,
+        "extraction_status": "failed",
+        "extraction_error": rfq_inbox.RATE_LIMITED_NOTE,
+        "created_at": created_at,
+        "rfq_sends": {"rfqs": {"project_id": "p1"}},
+    }
+    row.update(over)
+    return row
+
+
+def test_sweep_rereads_rate_limited_replies(db, monkeypatch):
+    db.tables["rfq_messages"] = [
+        _limited_row("m-1"),
+        _limited_row("m-2", extraction_error="AI capacity was busy"),  # not ours
+        _limited_row("m-3", extraction_status="done"),
+    ]
+    seen = []
+
+    def _refetch(project_id, message_id):
+        seen.append((project_id, message_id))
+        return {"extraction_status": "done"}
+
+    monkeypatch.setattr(rfq_inbox, "refetch_reply_files", _refetch)
+    assert rfq_inbox._retry_rate_limited_extractions(db) == 1
+    assert seen == [("p1", "m-1")]
+
+
+def test_sweep_stops_while_still_rate_limited(db, monkeypatch):
+    db.tables["rfq_messages"] = [_limited_row("m-1"), _limited_row("m-2")]
+    seen = []
+
+    def _refetch(project_id, message_id):
+        seen.append(message_id)
+        return {"extraction_status": "failed"}  # the row keeps RATE_LIMITED_NOTE
+
+    monkeypatch.setattr(rfq_inbox, "refetch_reply_files", _refetch)
+    rfq_inbox._retry_rate_limited_extractions(db)
+    assert seen == ["m-1"]
+
+
+def test_sweep_skips_replies_it_cannot_reread(db, monkeypatch):
+    db.tables["rfq_messages"] = [_limited_row("m-1"), _limited_row("m-2")]
+
+    def _refetch(project_id, message_id):
+        if message_id == "m-1":
+            raise ValueError("A quote was already recorded for this reply.")
+        return {"extraction_status": "done"}
+
+    monkeypatch.setattr(rfq_inbox, "refetch_reply_files", _refetch)
+    assert rfq_inbox._retry_rate_limited_extractions(db) == 1

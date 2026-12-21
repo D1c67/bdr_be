@@ -204,12 +204,17 @@ class Settings(BaseSettings):
     foundry_timeout_seconds: int = 300
     llm_max_concurrent_foundry: int = 16
     # How long a rate-limited call keeps waiting and retrying before it gives
-    # up for now. Interactive: someone is waiting on the page. Background
-    # (queue jobs and ingest pipelines): a queue job that still hits the limit
-    # is put back in the queue WITHOUT spending one of its attempts, so a rate
-    # limit never fails a job; a pipeline item retries on its next tick.
-    llm_rate_limit_max_wait_interactive_seconds: float = 120.0
+    # up for now. Interactive: someone is waiting on the page (kept short: a
+    # waiting call holds a request thread). Background (queue jobs): a job
+    # that still hits the limit is put back in the queue WITHOUT spending one
+    # of its attempts, so a rate limit never fails a job; the job's lease is
+    # renewed while it waits. Pipeline (email / RFP / quote-reply intake):
+    # short, because those loops hold a single-runner lease that is not
+    # renewed while waiting; the item is retried on a later tick without
+    # spending an attempt.
+    llm_rate_limit_max_wait_interactive_seconds: float = 90.0
     llm_rate_limit_max_wait_background_seconds: float = 300.0
+    llm_rate_limit_max_wait_pipeline_seconds: float = 30.0
     llm_rate_limit_requeue_seconds: int = 60
     # Optional per-model price overrides (USD per 1M tokens) as JSON, keyed by
     # model or deployment name, e.g.
@@ -1428,7 +1433,11 @@ class Settings(BaseSettings):
             raise ValueError("FOUNDRY_TIMEOUT_SECONDS must be at least 30.")
         if self.llm_max_concurrent_foundry < 1:
             raise ValueError("LLM_MAX_CONCURRENT_FOUNDRY must be at least 1.")
-        if self.llm_rate_limit_max_wait_interactive_seconds < 0 or self.llm_rate_limit_max_wait_background_seconds < 0:
+        if min(
+            self.llm_rate_limit_max_wait_interactive_seconds,
+            self.llm_rate_limit_max_wait_background_seconds,
+            self.llm_rate_limit_max_wait_pipeline_seconds,
+        ) < 0:
             raise ValueError("LLM_RATE_LIMIT_MAX_WAIT_*_SECONDS must be 0 or more.")
         if self.llm_rate_limit_requeue_seconds < 1:
             raise ValueError("LLM_RATE_LIMIT_REQUEUE_SECONDS must be at least 1.")
@@ -1989,14 +1998,23 @@ class Settings(BaseSettings):
         worst_call = max(
             self.self_hosted_llm_timeout_seconds,
             self.third_party_llm_timeout_seconds * (self.third_party_llm_max_retries + 1),
+            # Microsoft Foundry: no SDK retries, one call up to its timeout.
+            self.foundry_timeout_seconds,
         )
-        needed = self.llm_background_wait_seconds + worst_call
+        # Plus the rate-limit waiting a pipeline call may do before it gives
+        # up (services/llm_ratelimit); that wait does not renew this lease.
+        needed = (
+            self.llm_background_wait_seconds
+            + self.llm_rate_limit_max_wait_pipeline_seconds
+            + worst_call
+        )
         if self.rfp_email_ingestion_lease_seconds < needed:
             if "rfp_email_ingestion_lease_seconds" in self.model_fields_set:
                 raise ValueError(
                     "RFP_EMAIL_INGESTION_LEASE_SECONDS must be at least "
-                    "LLM_BACKGROUND_WAIT_SECONDS plus the longest single LLM call "
-                    "(the larger of SELF_HOSTED_LLM_TIMEOUT_SECONDS and "
+                    "LLM_BACKGROUND_WAIT_SECONDS plus LLM_RATE_LIMIT_MAX_WAIT_PIPELINE_SECONDS "
+                    "plus the longest single LLM call (the largest of "
+                    "SELF_HOSTED_LLM_TIMEOUT_SECONDS, FOUNDRY_TIMEOUT_SECONDS and "
                     "THIRD_PARTY_LLM_TIMEOUT_SECONDS x (THIRD_PARTY_LLM_MAX_RETRIES + 1)) "
                     f"({needed:g}) so the lease outlives one LLM call."
                 )

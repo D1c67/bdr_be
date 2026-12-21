@@ -229,11 +229,71 @@ def poll_once() -> None:
                 _ingest_message(sb, msg, by_conversation)
             except Exception:  # noqa: BLE001
                 logger.exception("Failed to ingest inbox message %s", msg.get("id"))
+
+        # 4b. Re-read replies whose price was not read because the AI
+        #     provider was rate limiting (still under this tick's lease).
+        try:
+            _retry_rate_limited_extractions(sb)
+        except Exception:  # noqa: BLE001 - a retry sweep must never sink the tick
+            logger.exception("Rate-limited quote re-read sweep failed")
     finally:
         # 5. Release the lease and persist the delta token — the token only when
         #    the batch actually finished (new_delta is None if the delta call
         #    itself failed, in which case the old cursor must stand).
         _release_lease(sb, key, new_delta)
+
+
+# extraction_error of a reply whose price was not read because the AI
+# provider was rate limiting. Also the marker the retry sweep selects on, so
+# keep the text stable (a changed text would orphan rows marked before it).
+RATE_LIMITED_NOTE = (
+    "The AI service was at its per-minute usage limit, so the price has not "
+    "been read yet. It is retried automatically every few minutes; you can "
+    "also enter the amount manually."
+)
+# Replies re-read per inbox tick, and how far back the sweep looks.
+_RATE_LIMIT_RETRY_BATCH = 5
+_RATE_LIMIT_RETRY_DAYS = 7
+
+
+def _retry_rate_limited_extractions(sb) -> int:
+    """Re-read up to _RATE_LIMIT_RETRY_BATCH replies marked RATE_LIMITED_NOTE
+    (oldest first) through refetch_reply_files, the PE's "Fetch linked files"
+    path: it claims the reply, reuses the files already stored, and writes
+    the outcome. Stops early when a re-read is rate limited again (the
+    provider is still saturated; the next tick tries again). Returns the
+    number re-read."""
+    cutoff = (_now() - timedelta(days=_RATE_LIMIT_RETRY_DAYS)).isoformat()
+    rows = (
+        sb.table("rfq_messages")
+        .select("id, rfq_sends(rfqs(project_id))")
+        .eq("extraction_status", "failed")
+        .eq("extraction_error", RATE_LIMITED_NOTE)
+        .gte("created_at", cutoff)
+        .order("created_at")
+        .limit(_RATE_LIMIT_RETRY_BATCH)
+        .execute()
+    ).data or []
+    done = 0
+    for row in rows:
+        project_id = (((row.get("rfq_sends") or {}).get("rfqs")) or {}).get("project_id")
+        if not project_id:
+            continue
+        try:
+            result = refetch_reply_files(project_id, row["id"])
+        except (LookupError, ValueError):
+            continue  # already re-read, recorded by hand, or nothing to read
+        except Exception:  # noqa: BLE001 - one bad reply must not stop the rest
+            logger.exception("Rate-limited quote re-read failed for rfq_message %s", row["id"])
+            continue
+        done += 1
+        if result.get("extraction_status") == "failed":
+            still = (
+                sb.table("rfq_messages").select("extraction_error").eq("id", row["id"]).execute()
+            ).data or []
+            if still and still[0].get("extraction_error") == RATE_LIMITED_NOTE:
+                break
+    return done
 
 
 def _active_sends(sb) -> list[dict]:
@@ -859,7 +919,17 @@ def _run_extraction(
             result = extract_quote_from_pdf(content, file_row["filename"], context)
         except Exception as exc:  # noqa: BLE001
             from app.services.llm_gate import LlmBusy
+            from app.services.llm_ratelimit import LlmRateLimited
 
+            if isinstance(exc, LlmRateLimited):
+                # The AI provider's per-minute limit. Not a failure (owner
+                # rule): the reply is marked with RATE_LIMITED_NOTE and the
+                # inbox poller re-reads it on a later tick
+                # (_retry_rate_limited_extractions).
+                sb.table("rfq_messages").update(
+                    {"extraction_status": "failed", "extraction_error": RATE_LIMITED_NOTE}
+                ).eq("id", message_row["id"]).execute()
+                return "failed"
             if isinstance(exc, LlmBusy):
                 # AI capacity gate saturated (no tokens were spent). Record an
                 # actionable note; "Fetch linked files" or manual entry cover

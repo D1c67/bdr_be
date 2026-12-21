@@ -45,10 +45,10 @@ def test_client_cache_key_tracks_third_party_bounds():
 
 
 def test_lease_default_stretches_to_cover_third_party_worst_case():
-    # 180 wait + 400 x (1 + 1) = 980, above the 600 default and the
-    # self-hosted 180 + 120 = 300.
+    # 180 wait + 30 rate-limit wait + 400 x (1 + 1) = 1010, above the 600
+    # default and the self-hosted 180 + 30 + 120 = 330.
     s = _s(third_party_llm_timeout_seconds=400, third_party_llm_max_retries=1)
-    assert s.rfp_email_ingestion_lease_seconds == 980
+    assert s.rfp_email_ingestion_lease_seconds == 1010
 
 
 def test_explicit_lease_shorter_than_third_party_call_refuses_to_boot():
