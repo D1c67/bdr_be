@@ -1432,6 +1432,16 @@ class Settings(BaseSettings):
                 "FOUNDRY_BASE_URL must be an https:// URL (the "
                 "Foundry resource's /openai/v1 endpoint)."
             )
+        if url:
+            # The Azure portal shows the bare resource endpoint
+            # (https://<resource>.openai.azure.com/); the OpenAI-compatible API
+            # lives under /openai/v1. Accept either form.
+            from urllib.parse import urlsplit
+
+            path = urlsplit(url).path.rstrip("/")
+            if path in ("", "/openai"):
+                url = url.rstrip("/").removesuffix("/openai") + "/openai/v1"
+            self.self_hosted_llm_foundry_base_url = url.rstrip("/")
         if self.foundry_reasoning_effort not in FOUNDRY_REASONING_EFFORTS:
             raise ValueError(
                 "FOUNDRY_REASONING_EFFORT must be one of "

@@ -526,3 +526,19 @@ def test_pasted_foundry_values_are_trimmed():
     assert s.self_hosted_llm_foundry_model == "gpt-6.2-sol"
     assert s.foundry_plans_model == "gpt-6.3-astra"
     assert s.foundry_reasoning_effort == "low"
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        "https://r.openai.azure.com",
+        "https://r.openai.azure.com/",
+        "https://r.openai.azure.com/openai",
+        "https://r.openai.azure.com/openai/v1",
+        "https://r.openai.azure.com/openai/v1/",
+    ],
+)
+def test_portal_endpoint_gets_the_v1_path(given):
+    assert _s(self_hosted_llm_foundry_base_url=given).self_hosted_llm_foundry_base_url == (
+        "https://r.openai.azure.com/openai/v1"
+    )
