@@ -1433,13 +1433,19 @@ class Settings(BaseSettings):
                 "Foundry resource's /openai/v1 endpoint)."
             )
         if url:
-            # The Azure portal shows the bare resource endpoint
-            # (https://<resource>.openai.azure.com/); the OpenAI-compatible API
-            # lives under /openai/v1. Accept either form.
+            # The Azure portal shows several addresses for one resource: the
+            # bare endpoint (https://<resource>.openai.azure.com/), a project
+            # endpoint (.../api/projects/<name>), or a deployment's Target URI
+            # (.../openai/v1/responses). The API key works on the resource's
+            # /openai/v1, so any Azure address reduces to that. A non-Azure
+            # host (a gateway) keeps its path, with /openai/v1 added when bare.
             from urllib.parse import urlsplit
 
-            path = urlsplit(url).path.rstrip("/")
-            if path in ("", "/openai"):
+            parts = urlsplit(url)
+            path = parts.path.rstrip("/")
+            if parts.hostname and parts.hostname.endswith(".azure.com"):
+                url = f"https://{parts.netloc}/openai/v1"
+            elif path in ("", "/openai"):
                 url = url.rstrip("/").removesuffix("/openai") + "/openai/v1"
             self.self_hosted_llm_foundry_base_url = url.rstrip("/")
         if self.foundry_reasoning_effort not in FOUNDRY_REASONING_EFFORTS:

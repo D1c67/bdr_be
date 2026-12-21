@@ -536,9 +536,21 @@ def test_pasted_foundry_values_are_trimmed():
         "https://r.openai.azure.com/openai",
         "https://r.openai.azure.com/openai/v1",
         "https://r.openai.azure.com/openai/v1/",
+        "https://r.openai.azure.com/openai/v1/responses",
+        "https://r.openai.azure.com/openai/responses?api-version=2025-04-01-preview",
     ],
 )
 def test_portal_endpoint_gets_the_v1_path(given):
     assert _s(self_hosted_llm_foundry_base_url=given).self_hosted_llm_foundry_base_url == (
         "https://r.openai.azure.com/openai/v1"
     )
+
+
+def test_project_endpoint_reduces_to_the_resource_v1():
+    s = _s(self_hosted_llm_foundry_base_url="https://r.services.ai.azure.com/api/projects/p/openai/v1/responses")
+    assert s.self_hosted_llm_foundry_base_url == "https://r.services.ai.azure.com/openai/v1"
+
+
+def test_gateway_host_keeps_its_path():
+    s = _s(self_hosted_llm_foundry_base_url="https://gw.example.com/foundry/openai/v1")
+    assert s.self_hosted_llm_foundry_base_url == "https://gw.example.com/foundry/openai/v1"
