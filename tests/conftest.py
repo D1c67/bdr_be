@@ -95,7 +95,7 @@ os.environ["RFP_TESTING_ENABLED"] = "false"
 # experimentation surface) — the routing tests assert on the field defaults.
 os.environ["FULL_SELF_HOSTED_LLMS_ENABLED"] = "false"
 for _var in list(os.environ):
-    if _var.startswith("SELF_HOSTED_") or _var.startswith(("CLAUDE_", "OPENAI_")):
+    if _var.startswith("SELF_HOSTED_") or _var.startswith(("CLAUDE_", "OPENAI_", "FOUNDRY_")):
         if _var.endswith("_API_KEY"):
             continue  # key presence is orthogonal; tests always override keys
         os.environ.pop(_var)

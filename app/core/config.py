@@ -69,10 +69,13 @@ def _parse_hhmm(raw: str, env_name: str) -> tuple[int, int]:
 # Which self-hosted endpoint is live (SELF_HOSTED_LLM_TARGET). Each target is a
 # base URL + API key + served-model triple: SELF_HOSTED_LLM_<TARGET>_{BASE_URL,
 # API_KEY,MODEL}. Adding a box = a new entry here plus its three fields.
-# `foundry` is not a box of ours: it is Microsoft Foundry (Azure), a hosted
-# OpenAI endpoint with a per-deployment tokens-per-minute limit. It rides the
-# same switch (Settings > AI model server) but routes as its own provider
-# (services/llm: provider "foundry"), see HOSTED_LLM_TARGETS.
+# `foundry` is not a box of ours and is not self-hosted: it is OpenAI's
+# models hosted by Microsoft on Microsoft Foundry (Azure), with a
+# per-deployment tokens-per-minute limit. It rides the same Settings > AI
+# model server switch as the boxes but routes as its own provider
+# (services/llm: provider "foundry"), see HOSTED_LLM_TARGETS. Its env vars
+# are FOUNDRY_BASE_URL / FOUNDRY_API_KEY / FOUNDRY_MODEL (aliases of the
+# self_hosted_llm_foundry_* fields, which the target machinery reads by name).
 SELF_HOSTED_LLM_TARGETS: tuple[str, ...] = ("local", "ec2", "ec2b", "ec2c", "foundry")
 # Targets served by a hosted provider instead of one of our boxes. They speak
 # the OpenAI Responses API, are rate limited (HTTP 429) instead of
@@ -176,13 +179,16 @@ class Settings(BaseSettings):
     self_hosted_llm_ec2c_base_url: str = ""
     self_hosted_llm_ec2c_api_key: str = ""
     self_hosted_llm_ec2c_model: str = ""
-    # Microsoft Foundry (target `foundry`). BASE_URL is the resource's v1
+    # Microsoft Foundry (target `foundry`): OpenAI models hosted by
+    # Microsoft, not self-hosted. FOUNDRY_BASE_URL is the resource's v1
     # endpoint, e.g. https://<resource>.openai.azure.com/openai/v1 (or
-    # https://<resource>.services.ai.azure.com/openai/v1); MODEL is the
-    # DEPLOYMENT name of the general model (GPT-6.2 Sol). https only.
-    self_hosted_llm_foundry_base_url: str = ""
-    self_hosted_llm_foundry_api_key: str = ""
-    self_hosted_llm_foundry_model: str = ""
+    # https://<resource>.services.ai.azure.com/openai/v1); FOUNDRY_MODEL is
+    # the DEPLOYMENT name of the general model (GPT-6.2 Sol). https only.
+    # The field names follow the target pattern (self_hosted_llm_<target>_*)
+    # because llm_target reads every target that way; the env names do not.
+    self_hosted_llm_foundry_base_url: str = Field("", validation_alias=AliasChoices("FOUNDRY_BASE_URL"))
+    self_hosted_llm_foundry_api_key: str = Field("", validation_alias=AliasChoices("FOUNDRY_API_KEY"))
+    self_hosted_llm_foundry_model: str = Field("", validation_alias=AliasChoices("FOUNDRY_MODEL"))
     # Deployment name AI Estimating (plans_*) uses while Foundry is live
     # (GPT-6.3 Astra). Empty = AI Estimating stays on OpenAI direct
     # (OPENAI_PLANS_MODEL) even while Foundry serves everything else.
@@ -1423,7 +1429,7 @@ class Settings(BaseSettings):
         url = self.self_hosted_llm_foundry_base_url
         if url and not url.startswith("https://"):
             raise ValueError(
-                "SELF_HOSTED_LLM_FOUNDRY_BASE_URL must be an https:// URL (the "
+                "FOUNDRY_BASE_URL must be an https:// URL (the "
                 "Foundry resource's /openai/v1 endpoint)."
             )
         if self.foundry_reasoning_effort not in FOUNDRY_REASONING_EFFORTS:

@@ -30,8 +30,8 @@ result to text or a parsed JSON dict:
   fallback covers it).
 
 Microsoft Foundry (2026-12-21): the `foundry` target of the model-server
-switch (services/llm_target) is a hosted OpenAI endpoint, not one of our
-boxes, so it routes as its own provider, "foundry": the Responses API (native
+switch (services/llm_target) is OpenAI's models hosted by Microsoft, not one
+of our boxes and not self-hosted, so it routes as its own provider, "foundry": the Responses API (native
 PDFs, images, strict structured outputs, reasoning effort) through an OpenAI
 client pointed at the resource's /openai/v1 URL. While it is live it serves
 every feature, AI Estimating included when FOUNDRY_PLANS_MODEL names a
@@ -454,12 +454,12 @@ def _require_route(feature: str, settings: Settings | None) -> tuple[Route, Sett
         if not route.base_url or not route.api_key:
             raise LlmNotConfigured(
                 "Microsoft Foundry is the live model server but its endpoint or "
-                "API key is not set (SELF_HOSTED_LLM_FOUNDRY_BASE_URL / _API_KEY)."
+                "API key is not set (FOUNDRY_BASE_URL / FOUNDRY_API_KEY)."
             )
         if not route.model:
             raise LlmNotConfigured(
                 "Microsoft Foundry is the live model server but no deployment is "
-                f"set for the '{feature}' feature (SELF_HOSTED_LLM_FOUNDRY_MODEL)."
+                f"set for the '{feature}' feature (FOUNDRY_MODEL)."
             )
     elif route.provider == "self_hosted":
         if not route.base_url:
